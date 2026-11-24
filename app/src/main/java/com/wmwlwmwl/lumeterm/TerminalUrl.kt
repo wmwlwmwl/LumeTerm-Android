@@ -3,15 +3,18 @@ package com.wmwlwmwl.lumeterm
 import com.termux.terminal.WcWidth
 import java.net.URI
 
-// 排除 ; | 等 shell 分隔符，避免 curl ...sh;else 把后续命令粘进链接
+// 排除 ; | 等 shell 分隔符，避免 curl ...sh;else 把后续命令粘进链接；
+// 同时排除全角标点，避免「https://x/y；后续中文说明」整段被当成链接
+private val URL_PUNCT = """\s<>"';|。，、；：！？（）【】《》「」『』“”‘’"""
 private val URL_IN_WORD = Regex(
-    """(?i)((?:https?|ftp)://[^\s<>"';|]+|www\.[^\s<>"';|]+|mailto:[^\s<>"';|]+)""",
+    """(?i)((?:https?|ftp)://[^$URL_PUNCT]+|www\.[^$URL_PUNCT]+|mailto:[^\s<>"';|]+)""",
 )
 
 // 尾部截断：ASCII 与全角标点、反引号（Markdown/提示里的 `url` 不要带进链接）
 private val TRAILING_PUNCT = charArrayOf(
     '.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '"', '\'', '`',
     '。', '，', '、', '；', '：', '！', '？', '）', '】', '》', '」',
+    '『', '』', '“', '”', '‘', '’', '〉',
 )
 
 data class TerminalUrlSpan(
