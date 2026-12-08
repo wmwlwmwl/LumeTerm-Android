@@ -99,8 +99,8 @@ Local data is unaffected.</string>
     <string name="server_count">%1$d servers</string>
     <string name="add">Add</string>
     <string name="search_servers">Search servers</string>
-    <string name="show_ip_short">Show IP</string>
-    <string name="hide_ip_short">Hide IP</string>
+    <string name="show_sensitive_short">Show Sensitive</string>
+    <string name="hide_sensitive_short">Hide Sensitive</string>
     <string name="credentials">Credentials</string>
     <string name="collapse_groups">Collapse groups</string>
     <string name="expand_groups">Expand groups</string>

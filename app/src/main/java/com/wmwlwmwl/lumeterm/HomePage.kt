@@ -87,7 +87,7 @@ fun HomePage(
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 LuminSecondaryButton(onClick = onToggleHideSensitive, modifier = Modifier.weight(1f)) {
-                    Text(if (hideSensitive) stringResource(R.string.show_ip_short) else stringResource(R.string.hide_ip_short))
+                    Text(if (hideSensitive) stringResource(R.string.show_sensitive_short) else stringResource(R.string.hide_sensitive_short))
                 }
                 LuminSecondaryButton(onClick = onOpenCredentials, modifier = Modifier.weight(1f)) {
                     Text(stringResource(R.string.credentials))

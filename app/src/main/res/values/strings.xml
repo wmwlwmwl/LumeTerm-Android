@@ -100,8 +100,8 @@
     <string name="server_count">%1$d 台服务器</string>
     <string name="add">添加</string>
     <string name="search_servers">搜索服务器</string>
-    <string name="show_ip_short">显IP</string>
-    <string name="hide_ip_short">隐IP</string>
+    <string name="show_sensitive_short">显敏感</string>
+    <string name="hide_sensitive_short">隐敏感</string>
     <string name="credentials">凭据</string>
     <string name="collapse_groups">收起分组</string>
     <string name="expand_groups">打开分组</string>
