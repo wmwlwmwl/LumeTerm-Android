@@ -73,7 +73,7 @@ android {
         applicationId = "com.wmwlwmwl.lumeterm"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
+        versionCode = 13
         versionName = lumetermVersionName
     }
 
