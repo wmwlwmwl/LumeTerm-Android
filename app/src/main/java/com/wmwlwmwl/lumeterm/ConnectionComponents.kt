@@ -46,6 +46,7 @@ fun CompactConnectionRow(
     onDelete: () -> Unit,
     credentials: List<Credential> = emptyList(),
     hideSensitive: Boolean = false,
+    dragHandleModifier: Modifier = Modifier,
 ) {
     var showMenu by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -68,48 +69,57 @@ fun CompactConnectionRow(
         colors = CardDefaults.cardColors(containerColor = LuminColors.SurfaceSunken),
         border = BorderStroke(1.dp, LuminColors.BorderSubtle),
     ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .combinedClickable(onClick = onConnect, onLongClick = { showMenu = true })
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LuminDot(LuminColors.Accent)
-            Spacer(Modifier.size(10.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(conn.name.ifBlank { conn.host }, style = MaterialTheme.typography.titleMedium, color = LuminColors.TextPrimary)
-                Text(
-                    if (hideSensitive) "•••@•••:•••" else "${conn.username}@${conn.host}:${conn.port}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = LuminColors.TextMuted,
-                )
-            }
-            Box {
-                Text(
-                    "⋮",
-                    color = LuminColors.TextMuted,
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier
-                        .combinedClickable(onClick = { showMenu = true }, onLongClick = { showMenu = true })
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-                DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                    // 与 PC 端一致：密码复制/SSH 链接仅对密码认证（含密码凭证引用）的服务器显示，
-                    // 私钥认证时隐藏，避免「显示却必失败」和暴露遗留密码
-                    val isPasswordAuth = effective.authMethod == "password"
-                    DropdownMenuItem(text = { Text(stringResource(R.string.connect)) }, onClick = { showMenu = false; onConnect() })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.edit)) }, onClick = { showMenu = false; onEdit() })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.clone)) }, onClick = { showMenu = false; onClone() })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.copy_ip)) }, onClick = { showMenu = false; copyText(conn.host) })
-                    if (isPasswordAuth) {
-                        DropdownMenuItem(text = { Text(stringResource(R.string.copy_password)) }, onClick = { showMenu = false; copyPassword() })
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            // 拖拽手柄独立于整行点击区域，长按拖动排序，不会误触发连接/菜单
+            Text(
+                "⋮⋮",
+                color = LuminColors.TextMuted,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = dragHandleModifier.padding(start = 8.dp, top = 10.dp, bottom = 10.dp),
+            )
+            Row(
+                Modifier
+                    .weight(1f)
+                    .combinedClickable(onClick = onConnect, onLongClick = { showMenu = true })
+                    .padding(start = 6.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LuminDot(LuminColors.Accent)
+                Spacer(Modifier.size(10.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(conn.name.ifBlank { conn.host }, style = MaterialTheme.typography.titleMedium, color = LuminColors.TextPrimary)
+                    Text(
+                        if (hideSensitive) "•••@•••:•••" else "${conn.username}@${conn.host}:${conn.port}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LuminColors.TextMuted,
+                    )
+                }
+                Box {
+                    Text(
+                        "⋮",
+                        color = LuminColors.TextMuted,
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier
+                            .combinedClickable(onClick = { showMenu = true }, onLongClick = { showMenu = true })
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                    DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                        // 与 PC 端一致：密码复制/SSH 链接仅对密码认证（含密码凭证引用）的服务器显示，
+                        // 私钥认证时隐藏，避免「显示却必失败」和暴露遗留密码
+                        val isPasswordAuth = effective.authMethod == "password"
+                        DropdownMenuItem(text = { Text(stringResource(R.string.connect)) }, onClick = { showMenu = false; onConnect() })
+                        DropdownMenuItem(text = { Text(stringResource(R.string.edit)) }, onClick = { showMenu = false; onEdit() })
+                        DropdownMenuItem(text = { Text(stringResource(R.string.clone)) }, onClick = { showMenu = false; onClone() })
+                        DropdownMenuItem(text = { Text(stringResource(R.string.copy_ip)) }, onClick = { showMenu = false; copyText(conn.host) })
+                        if (isPasswordAuth) {
+                            DropdownMenuItem(text = { Text(stringResource(R.string.copy_password)) }, onClick = { showMenu = false; copyPassword() })
+                        }
+                        DropdownMenuItem(text = { Text(stringResource(R.string.copy_port)) }, onClick = { showMenu = false; copyText(conn.port.toString()) })
+                        if (isPasswordAuth) {
+                            DropdownMenuItem(text = { Text(stringResource(R.string.copy_ssh_link)) }, onClick = { showMenu = false; copyText(buildSshLink(effective)) })
+                        }
+                        DropdownMenuItem(text = { Text(stringResource(R.string.delete)) }, onClick = { showMenu = false; onDelete() })
                     }
-                    DropdownMenuItem(text = { Text(stringResource(R.string.copy_port)) }, onClick = { showMenu = false; copyText(conn.port.toString()) })
-                    if (isPasswordAuth) {
-                        DropdownMenuItem(text = { Text(stringResource(R.string.copy_ssh_link)) }, onClick = { showMenu = false; copyText(buildSshLink(effective)) })
-                    }
-                    DropdownMenuItem(text = { Text(stringResource(R.string.delete)) }, onClick = { showMenu = false; onDelete() })
                 }
             }
         }

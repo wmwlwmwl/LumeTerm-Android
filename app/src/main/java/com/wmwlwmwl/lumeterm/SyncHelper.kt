@@ -157,6 +157,7 @@ object SyncHelper {
         var deleted = emptyMap<String, Long>()
         for (list in tombstones) deleted = mergeTombstoneMaps(deleted, tombstoneMap(list))
         val remoteMap = remote.associateBy { it.id }
+        val localMap = local.associateBy { it.id }
         val merged = mutableListOf<Connection>()
         val added = mutableSetOf<String>()
         val inferredTombs = mutableListOf<SyncTombstone>()
@@ -170,28 +171,35 @@ object SyncHelper {
             inferredTombs += SyncTombstone(key, at)
         }
 
+        // 顺序骨架取公共 ID 中 lastModified 较新的一侧：重排会 bump 所有连接的 lastModified，
+        // 因此对端合并时才会采用新顺序，而不是一直保留本地旧顺序。
+        var localMax = 0L
+        var remoteMax = 0L
         for (lc in local) {
-            if (lc.id in added) continue
-            val rc = remoteMap[lc.id]
-            if (rc != null) {
-                val chosen = if (rc.lastModified > lc.lastModified) rc else lc
-                if (!shouldDrop(chosen.id, chosen.lastModified, deleted)) merged += chosen
-            } else if (lc.lastModified > lastSyncTime && !shouldDrop(lc.id, lc.lastModified, deleted)) {
-                merged += lc
-            } else if (!shouldDrop(lc.id, lc.lastModified, deleted)) {
-                noteInferredDelete(lc.id, lc.lastModified)
-            }
-            added += lc.id
+            val rc = remoteMap[lc.id] ?: continue
+            if (lc.lastModified > localMax) localMax = lc.lastModified
+            if (rc.lastModified > remoteMax) remoteMax = rc.lastModified
         }
-        for (rc in remote) {
-            if (rc.id !in added) {
-                if (rc.lastModified > lastSyncTime && !shouldDrop(rc.id, rc.lastModified, deleted)) {
-                    merged += rc
-                } else if (!shouldDrop(rc.id, rc.lastModified, deleted)) {
-                    noteInferredDelete(rc.id, rc.lastModified)
-                }
-                added += rc.id
+        val remoteFirst = remoteMax > localMax
+        fun processConnection(conn: Connection, peerMap: Map<String, Connection>) {
+            if (conn.id in added) return
+            val peer = peerMap[conn.id]
+            if (peer != null) {
+                val chosen = if (peer.lastModified > conn.lastModified) peer else conn
+                if (!shouldDrop(chosen.id, chosen.lastModified, deleted)) merged += chosen
+            } else if (conn.lastModified > lastSyncTime && !shouldDrop(conn.id, conn.lastModified, deleted)) {
+                merged += conn
+            } else if (!shouldDrop(conn.id, conn.lastModified, deleted)) {
+                noteInferredDelete(conn.id, conn.lastModified)
             }
+            added += conn.id
+        }
+        if (remoteFirst) {
+            remote.forEach { processConnection(it, localMap) }
+            local.forEach { processConnection(it, remoteMap) }
+        } else {
+            local.forEach { processConnection(it, remoteMap) }
+            remote.forEach { processConnection(it, localMap) }
         }
 
         val hostPortMap = mutableMapOf<Triple<String, Int, String>, Int>()

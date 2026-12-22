@@ -510,6 +510,31 @@ fun mergeImportedSnapshot(
     )
 }
 
+/**
+ * 旧版本地分组顺序（仅分组名列表）一次性迁移：按旧顺序重排连接并 bump lastModified，
+ * 让顺序随同步传播。此后顺序完全以连接列表为准，空串代表未分组。
+ */
+fun applyLegacyGroupOrder(connections: List<Connection>, legacyGroups: List<String>, now: Long): List<Connection> {
+    val groups = connections.groupBy { it.group }
+    val ordered = legacyGroups.distinct().filter { it.isNotBlank() && it in groups }
+    val unordered = groups.keys.filter { it.isNotBlank() && it !in ordered }.sortedBy { it.lowercase() }
+    val result = (ordered + unordered).flatMap { groups[it].orEmpty() } + groups[""].orEmpty()
+    return result.map { it.copy(lastModified = now) }
+}
+
+/**
+ * 把 serverId 移到 targetId 相邻位置以完成组内拖动排序：
+ * 向下拖时目标索引仍在原位置，插到其后；向上拖时插到其前。
+ */
+fun moveConnectionAdjacent(connections: List<Connection>, serverId: String, targetId: String): List<Connection> {
+    val from = connections.indexOfFirst { it.id == serverId }
+    val to = connections.indexOfFirst { it.id == targetId }
+    if (from < 0 || to < 0 || from == to) return connections
+    val list = connections.toMutableList()
+    list.add(to, list.removeAt(from))
+    return list
+}
+
 fun applyCredentials(connections: List<Connection>, root: JSONObject): List<Connection> {
     val credentials = syncSnapshotFromJson(root).credentials.associateBy { it.id }
     return connections.map { conn ->

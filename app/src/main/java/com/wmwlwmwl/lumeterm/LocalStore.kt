@@ -153,15 +153,21 @@ class LocalStore(context: Context) {
 
     fun saveAiGlobalSettingsRaw(raw: String) = saveSensitive("ai_global_settings", raw)
 
-    fun loadGroupOrder(): List<String> {
+    /** 旧版分组顺序偏好迁移：写回连接顺序后删除该偏好，之后顺序完全以连接列表为准。 */
+    fun migrateLegacyGroupOrder(connections: List<Connection>): List<Connection> {
+        val legacy = loadGroupOrder()
+        if (legacy.isEmpty()) return connections
+        val migrated = applyLegacyGroupOrder(connections, legacy, System.currentTimeMillis())
+        saveConnections(migrated)
+        prefs.edit().remove("group_order").apply()
+        return migrated
+    }
+
+    private fun loadGroupOrder(): List<String> {
         val json = prefs.getString("group_order", "") ?: ""
         if (json.isBlank()) return emptyList()
         val array = JSONArray(json)
         return List(array.length()) { array.optString(it) }.filter { it.isNotBlank() }
-    }
-
-    fun saveGroupOrder(groups: List<String>) {
-        prefs.edit().putString("group_order", JSONArray(groups).toString()).apply()
     }
 
     fun loadAppLanguage(): String = normalizeAppLanguage(prefs.getString("app_language", APP_LANGUAGE_ZH_CN))

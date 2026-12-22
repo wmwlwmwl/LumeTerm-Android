@@ -730,4 +730,51 @@ class SyncLogicTest {
         assertTrue(plan.uploadIndexes.isEmpty())
     }
 
+    @Test
+    fun moveConnectionAdjacentReordersDownAndUp() {
+        fun conn(id: String) = Connection(id, id, "$id.example", username = "root")
+        val list = listOf(conn("a"), conn("b"), conn("c"))
+
+        // 向下拖到下一行：插到目标之后
+        assertEquals(listOf("b", "a", "c"), moveConnectionAdjacent(list, "a", "b").map { it.id })
+        // 向上拖到上一行：插到目标之前
+        assertEquals(listOf("a", "c", "b"), moveConnectionAdjacent(list, "c", "b").map { it.id })
+        // 跨多行向下（逐行换位两次）
+        val down = moveConnectionAdjacent(moveConnectionAdjacent(list, "a", "b"), "a", "c")
+        assertEquals(listOf("b", "c", "a"), down.map { it.id })
+    }
+
+    @Test
+    fun mergeConnectionsOrderFollowsNewerSide() {
+        fun conn(id: String, lm: Long) = Connection(id, id, "$id.example", username = "root", lastModified = lm)
+        val local = listOf(conn("1", 100), conn("2", 100), conn("3", 100))
+        val remote = listOf(conn("3", 200), conn("1", 200), conn("2", 200))
+
+        // 远端重排会 bump 全部 lastModified，顺序骨架应取远端
+        assertEquals(
+            listOf("3", "1", "2"),
+            SyncHelper.mergeConnections(local, remote, 50).connections.map { it.id },
+        )
+        // 本地更新时顺序骨架仍取本地
+        val newerLocal = listOf(conn("1", 300), conn("2", 300), conn("3", 300))
+        assertEquals(
+            listOf("1", "2", "3"),
+            SyncHelper.mergeConnections(newerLocal, remote, 50).connections.map { it.id },
+        )
+    }
+
+    @Test
+    fun legacyGroupOrderMigratesIntoConnectionOrder() {
+        val a = Connection("a", "a", "a.example", username = "root", group = "G2", lastModified = 1)
+        val b = Connection("b", "b", "b.example", username = "root", lastModified = 1)
+        val c = Connection("c", "c", "c.example", username = "root", group = "G1", lastModified = 1)
+        val d = Connection("d", "d", "d.example", username = "root", group = "G2", lastModified = 1)
+
+        val migrated = applyLegacyGroupOrder(listOf(a, b, c, d), listOf("G1"), now = 900)
+
+        // G1（旧顺序）→ G2（按名称）→ 未分组放最后，组内保持原顺序
+        assertEquals(listOf("c", "a", "d", "b"), migrated.map { it.id })
+        assertTrue(migrated.all { it.lastModified == 900L })
+    }
+
 }

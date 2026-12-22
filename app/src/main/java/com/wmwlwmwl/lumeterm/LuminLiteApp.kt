@@ -46,7 +46,7 @@ fun LuminLiteApp(
     onAppLanguageChange: (String) -> Unit,
     onAppThemeChange: (String) -> Unit,
 ) {
-    var connections by remember { mutableStateOf(store.loadConnections()) }
+    var connections by remember { mutableStateOf(store.migrateLegacyGroupOrder(store.loadConnections())) }
     var credentials by remember { mutableStateOf(store.loadCredentials()) }
     var proxyNodes by remember { mutableStateOf(store.loadProxyNodes()) }
     var quickCommandsRaw by remember { mutableStateOf(store.loadQuickCommandsRaw()) }
@@ -447,7 +447,6 @@ fun LuminLiteApp(
             if (entry != null) navigateTo(AppScreen.Terminal(entry.conn, entry.sessionId))
         }
     }
-    var groupOrder by remember { mutableStateOf(store.loadGroupOrder()) }
     val collapsedGroups = remember { mutableStateListOf<String>() }
     var searchQuery by remember { mutableStateOf("") }
     val filteredConnections = if (searchQuery.isBlank()) connections else connections.filter {
@@ -456,11 +455,13 @@ fun LuminLiteApp(
             it.username.contains(searchQuery, ignoreCase = true)
     }
     val ungroupedLabel = stringResource(R.string.ungrouped)
+    // 分组顺序 = 连接列表里首次出现的顺序（未分组同样按位置参与），顺序即数据，不再单独存偏好
     val groupedConnections = filteredConnections.groupBy { it.group.ifBlank { ungroupedLabel } }
-    val existingGroups = groupedConnections.keys.toList()
-    val orderedGroups = groupOrder.filter { it in existingGroups } + existingGroups.filterNot { it in groupOrder }.sortedBy { if (it == ungroupedLabel) "" else it.lowercase() }
+    val orderedGroups = groupedConnections.keys.toList()
 
     var collapsedBeforeGroupDrag by remember { mutableStateOf<List<String>?>(null) }
+    var groupOrderBeforeDrag by remember { mutableStateOf<List<String>?>(null) }
+    var serverOrderBeforeDrag by remember { mutableStateOf<List<String>?>(null) }
     val homeLazyListState = rememberLazyListState()
     val homeReorderableState = rememberReorderableLazyListState(homeLazyListState) { from, to ->
         val fromKey = from.key as? String
@@ -468,18 +469,28 @@ fun LuminLiteApp(
         if (fromKey == null || !fromKey.startsWith("group-") || toKey == null || !toKey.startsWith("group-")) return@rememberReorderableLazyListState
         val fromGroup = fromKey.removePrefix("group-")
         val toGroup = toKey.removePrefix("group-")
-        val fromIndex = orderedGroups.indexOf(fromGroup)
-        val toIndex = orderedGroups.indexOf(toGroup)
-        if (fromIndex < 0 || toIndex < 0) return@rememberReorderableLazyListState
-        val list = orderedGroups.toMutableList()
-        list.removeAt(fromIndex)
-        list.add(toIndex, fromGroup)
-        groupOrder = list
+        // 基于完整连接列表换位，避免搜索态拖拽把未命中搜索的分组丢掉
+        val byGroup = connections.groupBy { it.group.ifBlank { ungroupedLabel } }
+        val fullOrder = byGroup.keys.toMutableList()
+        val fromIndex = fullOrder.indexOf(fromGroup)
+        val toIndex = fullOrder.indexOf(toGroup)
+        if (fromIndex < 0 || toIndex < 0 || fromIndex == toIndex) return@rememberReorderableLazyListState
+        fullOrder.removeAt(fromIndex)
+        fullOrder.add(toIndex, fromGroup)
+        connections = fullOrder.flatMap { byGroup[it].orEmpty() }
     }
+    // 长按拖拽句柄会长期持有回调闭包，组合时捕获的 orderedGroups 可能已过期，
+    // 因此拖拽开始/结束一律按实时状态重新推导，避免比较失真导致顺序没写盘
+    fun currentGroupOrder(): List<String> =
+        connections.groupBy { it.group.ifBlank { ungroupedLabel } }.keys.toList()
     fun collapseAllGroupsForDrag() {
-        if (collapsedBeforeGroupDrag == null) collapsedBeforeGroupDrag = collapsedGroups.toList()
+        if (collapsedBeforeGroupDrag == null) {
+            collapsedBeforeGroupDrag = collapsedGroups.toList()
+            groupOrderBeforeDrag = currentGroupOrder()
+        }
+        val groups = currentGroupOrder()
         collapsedGroups.clear()
-        orderedGroups.forEach { collapsedGroups.add(it) }
+        collapsedGroups.addAll(groups)
     }
     fun restoreGroupsAfterDrag() {
         collapsedBeforeGroupDrag?.let { previous ->
@@ -487,7 +498,27 @@ fun LuminLiteApp(
             collapsedGroups.addAll(previous)
         }
         collapsedBeforeGroupDrag = null
-        store.saveGroupOrder(groupOrder)
+        val before = groupOrderBeforeDrag
+        groupOrderBeforeDrag = null
+        if (before == null || before == currentGroupOrder()) return
+        // 重排即数据：bump lastModified 后写盘，让同步把新顺序带到其它端
+        val now = System.currentTimeMillis()
+        connections = connections.map { it.copy(lastModified = now) }
+        store.saveConnections(connections)
+        triggerAutoSync()
+    }
+    fun beginServerOrderDrag() {
+        if (serverOrderBeforeDrag == null) serverOrderBeforeDrag = connections.map { it.id }
+    }
+    fun persistServerOrderAfterDrag() {
+        val before = serverOrderBeforeDrag ?: return
+        serverOrderBeforeDrag = null
+        if (before == connections.map { it.id }) return
+        // 组内重排同样 bump lastModified 写盘，让同步把新顺序带到其它端
+        val now = System.currentTimeMillis()
+        connections = connections.map { it.copy(lastModified = now) }
+        store.saveConnections(connections)
+        triggerAutoSync()
     }
 
     val visibleTerminalScreen = when {
@@ -879,6 +910,9 @@ fun LuminLiteApp(
             // 与 PC 一致：克隆预填全部字段，id 置空走新增
             onClone = { conn -> navigateTo(AppScreen.ConnectionEdit(conn.copy(id = ""))) },
             onDelete = { conn -> pendingDeleteConnection = conn },
+            onMoveServer = { id, targetId -> connections = moveConnectionAdjacent(connections, id, targetId) },
+            onServerDragStarted = { beginServerOrderDrag() },
+            onServerDragStopped = { persistServerOrderAfterDrag() },
             onGroupDragStarted = { collapseAllGroupsForDrag() },
             onGroupDragStopped = { restoreGroupsAfterDrag() },
             homeLazyListState = homeLazyListState,
@@ -912,7 +946,7 @@ fun LuminLiteApp(
                     connections + conn
                 } else {
                     connections.map { if (it.id == conn.id) conn else it }
-                }.sortedBy { it.name.lowercase() }
+                }
                 store.saveConnections(connections)
                 message = context.getString(R.string.saved_server, conn.name.ifBlank { conn.host })
                 triggerAutoSync()
