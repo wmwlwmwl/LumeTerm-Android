@@ -525,14 +525,22 @@ fun applyLegacyGroupOrder(connections: List<Connection>, legacyGroups: List<Stri
 /**
  * 把 serverId 移到 targetId 相邻位置以完成组内拖动排序：
  * 向下拖时目标索引仍在原位置，插到其后；向上拖时插到其前。
+ * 只在同组连接占据的列表槽位内换位，避免移动其他分组的位置（分组顺序按首次出现推导）。
  */
 fun moveConnectionAdjacent(connections: List<Connection>, serverId: String, targetId: String): List<Connection> {
     val from = connections.indexOfFirst { it.id == serverId }
     val to = connections.indexOfFirst { it.id == targetId }
     if (from < 0 || to < 0 || from == to) return connections
-    val list = connections.toMutableList()
-    list.add(to, list.removeAt(from))
-    return list
+    val group = connections[from].group
+    val slots = connections.indices.filter { connections[it].group == group }
+    val groupItems = slots.map { connections[it] }.toMutableList()
+    val fromSlot = groupItems.indexOfFirst { it.id == serverId }
+    val toSlot = groupItems.indexOfFirst { it.id == targetId }
+    if (fromSlot < 0 || toSlot < 0) return connections
+    groupItems.add(toSlot, groupItems.removeAt(fromSlot))
+    val result = connections.toMutableList()
+    slots.forEachIndexed { i, idx -> result[idx] = groupItems[i] }
+    return result
 }
 
 /** 仅比较两侧共同 ID 的相对顺序是否一致，用于判断同步是否采用了远端顺序。 */

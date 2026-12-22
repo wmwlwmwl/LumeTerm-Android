@@ -63,6 +63,8 @@ fun LuminLiteApp(
     var recoveryPasswordAttempt by remember { mutableStateOf(0) }
     var pendingRecoveryPasswordSync by remember { mutableStateOf<CompletableDeferred<String?>?>(null) }
     var syncBusy by remember { mutableStateOf(false) }
+    // 同步进行中又来了新请求（或被并发改动作废）：本轮结束后补跑一次
+    var pendingAutoSync by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val recoveryPasswordFailedMessage = stringResource(R.string.recovery_password_failed_three_times)
@@ -78,6 +80,7 @@ fun LuminLiteApp(
     ): SyncHelper.SyncOutcome? {
         // 正在同步时返回可识别的 skip，避免 null 导致上层既不弹窗也不 Toast
         if (syncBusy) {
+            pendingAutoSync = true
             return SyncHelper.SyncOutcome(
                 "skip", connections, credentials, quickCommandsRaw, proxyNodes,
                 aiProvidersRaw, aiGlobalSettingsRaw, SyncInProgressException(),
@@ -86,6 +89,7 @@ fun LuminLiteApp(
         syncBusy = true
         try {
             var outcome = sync()
+            if (outcome.stale) pendingAutoSync = true
             if (outcome.failure !is RecoveryPasswordException) return outcome
             repeat(3) { attempt ->
                 recoveryPasswordAttempt = attempt
@@ -97,6 +101,7 @@ fun LuminLiteApp(
                 recoveryPasswordInput = ""
                 if (password == null) return null
                 outcome = retry(password)
+                if (outcome.stale) pendingAutoSync = true
                 if (outcome.failure !is RecoveryPasswordException) return outcome
             }
             message = recoveryPasswordFailedMessage
@@ -112,6 +117,8 @@ fun LuminLiteApp(
         // 失败/需手动确认：不要用空合并结果覆盖界面上的服务器列表
         if (outcome.failure != null) return
         if (outcome.needsManualTombstoneConfirm) return
+        // 同步期间本地被改过：旧快照结果作废，等补跑
+        if (outcome.stale) return
         if (expectedQuickCommands != null && store.loadQuickCommandsRaw() != expectedQuickCommands) return
         connections = outcome.mergedConnections
         credentials = outcome.mergedCredentials
@@ -132,7 +139,7 @@ fun LuminLiteApp(
      */
     fun resolveLegacyGroupOrderAfterSync(legacy: List<String>, beforeIds: List<String>, outcome: SyncHelper.SyncOutcome?) {
         if (legacy.isEmpty()) return
-        if (outcome == null || outcome.failure != null || outcome.needsManualTombstoneConfirm) {
+        if (outcome == null || outcome.failure != null || outcome.needsManualTombstoneConfirm || outcome.stale) {
             applyLegacyGroupOrderLocally(legacy)
             return
         }
@@ -441,6 +448,13 @@ fun LuminLiteApp(
     LaunchedEffect(legacyOrderPushPending) {
         if (legacyOrderPushPending) {
             legacyOrderPushPending = false
+            triggerAutoSync()
+        }
+    }
+    // 同步进行中攒下的请求：等本轮结束（syncBusy 释放）后补跑
+    LaunchedEffect(syncBusy, pendingAutoSync) {
+        if (!syncBusy && pendingAutoSync) {
+            pendingAutoSync = false
             triggerAutoSync()
         }
     }

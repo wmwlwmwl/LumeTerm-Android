@@ -229,49 +229,55 @@ private fun DraggableServerRow(
         Modifier
             .fillMaxWidth()
             .zIndex(if (dragging) 1f else 0f)
-            .graphicsLayer { translationY = if (dragging) dragState.offsetY else 0f }
             .onGloballyPositioned { coordinates ->
+                // 这里取未应用拖动平移的布局位置；求落点时再加 offsetY，避免重复计算偏移
                 dragState.tops[conn.id] = coordinates.positionInParent().y
                 dragState.heights[conn.id] = coordinates.size.height.toFloat()
             },
     ) {
-        CompactConnectionRow(
-            conn = conn,
-            credentials = credentials,
-            onConnect = onConnect,
-            onEdit = onEdit,
-            onClone = onClone,
-            onDelete = onDelete,
-            hideSensitive = hideSensitive,
-            dragHandleModifier = Modifier.pointerInput(conn.id) {
-                detectDragGesturesAfterLongPress(
-                    onDragStart = {
-                        dragState.draggingId = conn.id
-                        dragState.offsetY = 0f
-                        onDragStarted()
-                    },
-                    onDrag = { change, dragAmount ->
-                        change.consume()
-                        dragState.offsetY += dragAmount.y
-                        resolveServerDragMove(dragState, latestSiblings.value, latestMove.value)
-                    },
-                    onDragEnd = {
-                        dragState.draggingId = null
-                        dragState.offsetY = 0f
-                        onDragStopped()
-                    },
-                    onDragCancel = {
-                        dragState.draggingId = null
-                        dragState.offsetY = 0f
-                        onDragStopped()
-                    },
-                )
-            },
-        )
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .graphicsLayer { translationY = if (dragging) dragState.offsetY else 0f },
+        ) {
+            CompactConnectionRow(
+                conn = conn,
+                credentials = credentials,
+                onConnect = onConnect,
+                onEdit = onEdit,
+                onClone = onClone,
+                onDelete = onDelete,
+                hideSensitive = hideSensitive,
+                dragHandleModifier = Modifier.pointerInput(conn.id) {
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = {
+                            dragState.draggingId = conn.id
+                            dragState.offsetY = 0f
+                            onDragStarted()
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            dragState.offsetY += dragAmount.y
+                            resolveServerDragMove(dragState, latestSiblings.value, latestMove.value)
+                        },
+                        onDragEnd = {
+                            dragState.draggingId = null
+                            dragState.offsetY = 0f
+                            onDragStopped()
+                        },
+                        onDragCancel = {
+                            dragState.draggingId = null
+                            dragState.offsetY = 0f
+                            onDragStopped()
+                        },
+                    )
+                },
+            )
+        }
     }
 }
 
-/** 每次拖动事件最多与相邻行换位一次；换位后抵消对应行高，保证行继续跟随手指 */
+/** 每次拖动事件最多与相邻行换位一次；换位后按实际布局位移补偿，保证行继续跟随手指 */
 private fun resolveServerDragMove(
     state: ServerRowDragState,
     siblings: List<Connection>,
@@ -282,14 +288,14 @@ private fun resolveServerDragMove(
     val index = ids.indexOf(draggingId)
     if (index < 0) return
     val top = state.tops[draggingId] ?: return
-    val height = state.heights[draggingId] ?: return
     if (state.offsetY > 0f) {
         val nextId = ids.getOrNull(index + 1) ?: return
         val nextTop = state.tops[nextId] ?: return
         val nextHeight = state.heights[nextId] ?: return
-        if (top + height + state.offsetY > nextTop + nextHeight / 2f) {
+        if (top + (state.heights[draggingId] ?: 0f) + state.offsetY > nextTop + nextHeight / 2f) {
             onMoveServer(draggingId, nextId)
-            state.offsetY -= nextHeight
+            // 布局位移包含行间距（兄弟行之间还有 Spacer/间距），按实际位移差补偿
+            state.offsetY -= nextTop - top
         }
     } else if (state.offsetY < 0f) {
         val prevId = ids.getOrNull(index - 1) ?: return
@@ -297,7 +303,7 @@ private fun resolveServerDragMove(
         val prevHeight = state.heights[prevId] ?: return
         if (top + state.offsetY < prevTop + prevHeight / 2f) {
             onMoveServer(draggingId, prevId)
-            state.offsetY += prevHeight
+            state.offsetY += top - prevTop
         }
     }
 }

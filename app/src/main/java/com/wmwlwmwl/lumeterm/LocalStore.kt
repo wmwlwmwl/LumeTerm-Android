@@ -54,6 +54,14 @@ data class SftpConfig(
 
 class LocalStore(context: Context) {
     private val prefs = context.getSharedPreferences("lumin_lite", Context.MODE_PRIVATE)
+    // 同步类数据（连接/凭据/代理/AI/快捷命令）写入代次：同步开始后若变化，说明期间本地被改过
+    private val syncDataVersion = java.util.concurrent.atomic.AtomicLong(0)
+
+    fun dataVersion(): Long = syncDataVersion.get()
+
+    private fun bumpSyncDataVersion() {
+        syncDataVersion.incrementAndGet()
+    }
 
     private fun keystoreSecretKey(): SecretKey {
         val alias = "lumin_sync_recovery_password"
@@ -131,27 +139,45 @@ class LocalStore(context: Context) {
 
     fun loadConnections(): List<Connection> = connectionsFromJson(loadSensitive("connections"))
 
-    fun saveConnections(connections: List<Connection>) = saveSensitive("connections", connectionsToJson(connections))
+    fun saveConnections(connections: List<Connection>) {
+        saveSensitive("connections", connectionsToJson(connections))
+        bumpSyncDataVersion()
+    }
 
     fun loadCredentials(): List<Credential> = credentialsFromJson(loadSensitive("credentials"))
 
-    fun saveCredentials(credentials: List<Credential>) = saveSensitive("credentials", credentialsToJson(credentials))
+    fun saveCredentials(credentials: List<Credential>) {
+        saveSensitive("credentials", credentialsToJson(credentials))
+        bumpSyncDataVersion()
+    }
 
     fun loadProxyNodes(): List<ProxyNode> = proxyNodesFromJson(loadSensitive("proxy_nodes"))
 
-    fun saveProxyNodes(proxyNodes: List<ProxyNode>) = saveSensitive("proxy_nodes", proxyNodesToJson(proxyNodes))
+    fun saveProxyNodes(proxyNodes: List<ProxyNode>) {
+        saveSensitive("proxy_nodes", proxyNodesToJson(proxyNodes))
+        bumpSyncDataVersion()
+    }
 
     fun loadQuickCommandsRaw(): String = loadSensitive("quick_commands")
 
-    fun saveQuickCommandsRaw(json: String) = saveSensitive("quick_commands", json)
+    fun saveQuickCommandsRaw(json: String) {
+        saveSensitive("quick_commands", json)
+        bumpSyncDataVersion()
+    }
 
     fun loadAiProvidersRaw(): String = loadSensitive("ai_providers")
 
-    fun saveAiProvidersRaw(raw: String) = saveSensitive("ai_providers", raw)
+    fun saveAiProvidersRaw(raw: String) {
+        saveSensitive("ai_providers", raw)
+        bumpSyncDataVersion()
+    }
 
     fun loadAiGlobalSettingsRaw(): String = loadSensitive("ai_global_settings")
 
-    fun saveAiGlobalSettingsRaw(raw: String) = saveSensitive("ai_global_settings", raw)
+    fun saveAiGlobalSettingsRaw(raw: String) {
+        saveSensitive("ai_global_settings", raw)
+        bumpSyncDataVersion()
+    }
 
     /** 旧版分组顺序偏好（待同步判定后再决定采用或放弃）。 */
     fun loadPendingLegacyGroupOrder(): List<String> = loadGroupOrder()

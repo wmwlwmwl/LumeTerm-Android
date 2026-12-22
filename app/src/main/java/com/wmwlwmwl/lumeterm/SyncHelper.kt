@@ -84,6 +84,8 @@ object SyncHelper {
         /** AutoSync 首次接触后端且墓碑会静默删远端项时跳过，需用户手动合并确认 */
         val needsManualTombstoneConfirm: Boolean = false,
         val skipProvider: String = "",
+        /** 同步期间本地数据又被改过：本轮基于旧快照的结果作废，交给上层补跑 */
+        val stale: Boolean = false,
     ) {
         val error: String? get() = failure?.message
     }
@@ -788,6 +790,8 @@ object SyncHelper {
         recoveryPassword: String,
         saveCandidatePassword: Boolean,
     ): SyncOutcome {
+        // 记下读取本地数据前的写入代次，回写/上传前比对，避免旧快照覆盖同步期间的新改动
+        val version = store.dataVersion()
         val targets = try {
             providers.map { provider ->
                 val (instance, maxBackups) = providerInstance(store, provider, trustInteraction)
@@ -824,6 +828,13 @@ object SyncHelper {
         val syncTime = System.currentTimeMillis()
         val lastSyncTime = store.loadLastSyncTimeMin(providers)
         val plan = planSync(local, remotes, lastSyncTime, syncTime)
+        // 同步期间本地数据又被改过：旧快照回写/上传会覆盖新改动，放弃并让上层补跑
+        if (store.dataVersion() != version) {
+            return SyncOutcome(
+                "skip", connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw,
+                stale = true,
+            )
+        }
         val uploaded = mutableListOf<Triple<SyncProvider, String, Int>>()
         try {
             plan.uploadIndexes.forEach { index ->
@@ -856,6 +867,7 @@ object SyncHelper {
         recoveryPassword: String,
         saveCandidatePassword: Boolean,
     ): SyncOutcome = withContext(Dispatchers.IO) {
+        val version = store.dataVersion()
         val lastSyncTime = store.loadLastSyncTime(provider)
         val (instance, maxBackups) = try {
             providerInstance(store, provider, trustInteraction)
@@ -888,6 +900,13 @@ object SyncHelper {
         )
         val syncTime = System.currentTimeMillis()
         val plan = planSync(local, listOf(remoteSnap), lastSyncTime, syncTime)
+        // 同步期间本地数据又被改过：旧快照回写/上传会覆盖新改动，放弃并让上层补跑
+        if (store.dataVersion() != version) {
+            return@withContext SyncOutcome(
+                "skip", connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw,
+                stale = true,
+            )
+        }
         var uploadedName: String? = null
         try {
             if (plan.uploadIndexes.isNotEmpty()) uploadedName = uploadSnapshot(instance, plan.snapshot, recoveryPassword)

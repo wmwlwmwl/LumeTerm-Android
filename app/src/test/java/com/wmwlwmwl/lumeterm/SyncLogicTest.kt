@@ -745,6 +745,20 @@ class SyncLogicTest {
     }
 
     @Test
+    fun moveConnectionAdjacentSwapsWithinSameGroupSlots() {
+        // 交错分组：拖 a 到 c 只交换 G1 槽位，G2 的 b 保持原位，组位置不漂移
+        val list = listOf(
+            Connection("a", "a", "a.example", username = "root", group = "G1"),
+            Connection("b", "b", "b.example", username = "root", group = "G2"),
+            Connection("c", "c", "c.example", username = "root", group = "G1"),
+        )
+
+        assertEquals(listOf("c", "b", "a"), moveConnectionAdjacent(list, "a", "c").map { it.id })
+        // 跨组目标不在同组槽位 → 原样返回
+        assertEquals(listOf("a", "b", "c"), moveConnectionAdjacent(list, "a", "b").map { it.id })
+    }
+
+    @Test
     fun sameRelativeOrderComparesOnlyCommonIds() {
         // 共同 ID 相对顺序一致 → 视为本地顺序胜出（单侧新增项不影响判定）
         assertTrue(sameRelativeOrder(listOf("a", "b"), listOf("a", "b", "x")))
