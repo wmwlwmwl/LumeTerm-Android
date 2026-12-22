@@ -63,7 +63,7 @@ fun HomePage(
     onEdit: (Connection) -> Unit,
     onClone: (Connection) -> Unit,
     onDelete: (Connection) -> Unit,
-    onMoveServer: (serverId: String, targetServerId: String) -> Unit,
+    onMoveServer: (serverId: String, targetServerId: String) -> Boolean,
     onServerDragStarted: () -> Unit,
     onServerDragStopped: () -> Unit,
     onGroupDragStarted: () -> Unit,
@@ -72,6 +72,8 @@ fun HomePage(
     homeReorderableState: ReorderableLazyListState,
 ) {
     val allCollapsed = orderedGroups.isNotEmpty() && orderedGroups.all { it in collapsedGroups }
+    // 分组身份就是连接原始 group 字段（空串=未分组），仅显示时替换成“未分组”文案
+    val ungroupedLabel = stringResource(R.string.ungrouped)
     LazyColumn(
         Modifier.fillMaxSize().background(LuminColors.SurfaceBase).padding(horizontal = 16.dp, vertical = 12.dp),
         state = homeLazyListState,
@@ -158,7 +160,7 @@ fun HomePage(
                                 Text(if (collapsed) "▸" else "▾", color = LuminColors.Accent)
                                 Spacer(Modifier.size(10.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text(groupName, style = MaterialTheme.typography.titleMedium, color = LuminColors.TextPrimary)
+                                    Text(groupName.ifEmpty { ungroupedLabel }, style = MaterialTheme.typography.titleMedium, color = LuminColors.TextPrimary)
                                     Text(
                                         stringResource(R.string.server_count, groupConnections.size),
                                         color = LuminColors.TextMuted,
@@ -217,7 +219,7 @@ private fun DraggableServerRow(
     onEdit: () -> Unit,
     onClone: () -> Unit,
     onDelete: () -> Unit,
-    onMoveServer: (String, String) -> Unit,
+    onMoveServer: (String, String) -> Boolean,
     onDragStarted: () -> Unit,
     onDragStopped: () -> Unit,
 ) {
@@ -281,7 +283,7 @@ private fun DraggableServerRow(
 private fun resolveServerDragMove(
     state: ServerRowDragState,
     siblings: List<Connection>,
-    onMoveServer: (String, String) -> Unit,
+    onMoveServer: (String, String) -> Boolean,
 ) {
     val draggingId = state.draggingId ?: return
     val ids = siblings.map { it.id }
@@ -293,17 +295,20 @@ private fun resolveServerDragMove(
         val nextTop = state.tops[nextId] ?: return
         val nextHeight = state.heights[nextId] ?: return
         if (top + (state.heights[draggingId] ?: 0f) + state.offsetY > nextTop + nextHeight / 2f) {
-            onMoveServer(draggingId, nextId)
-            // 布局位移包含行间距（兄弟行之间还有 Spacer/间距），按实际位移差补偿
-            state.offsetY -= nextTop - top
+            // 只有真的换位了才补偿偏移，否则行会突然跳动
+            if (onMoveServer(draggingId, nextId)) {
+                // 布局位移包含行间距（兄弟行之间还有 Spacer/间距），按实际位移差补偿
+                state.offsetY -= nextTop - top
+            }
         }
     } else if (state.offsetY < 0f) {
         val prevId = ids.getOrNull(index - 1) ?: return
         val prevTop = state.tops[prevId] ?: return
         val prevHeight = state.heights[prevId] ?: return
         if (top + state.offsetY < prevTop + prevHeight / 2f) {
-            onMoveServer(draggingId, prevId)
-            state.offsetY += top - prevTop
+            if (onMoveServer(draggingId, prevId)) {
+                state.offsetY += top - prevTop
+            }
         }
     }
 }

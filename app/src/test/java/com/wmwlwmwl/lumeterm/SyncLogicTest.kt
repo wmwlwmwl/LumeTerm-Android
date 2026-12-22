@@ -803,4 +803,16 @@ class SyncLogicTest {
         assertTrue(migrated.all { it.lastModified == 1L })
     }
 
+    @Test
+    fun legacyGroupOrderKeepsUngroupedPositionFromLocalizedLabel() {
+        val a = Connection("a", "a", "a.example", username = "root", group = "G2", lastModified = 1)
+        val b = Connection("b", "b", "b.example", username = "root", lastModified = 1)
+        val c = Connection("c", "c", "c.example", username = "root", group = "G1", lastModified = 1)
+
+        // 旧版把未分组的本地化标签当分组键保存：应还原到原本位置而不是固定追加到末尾
+        val migrated = applyLegacyGroupOrder(listOf(a, b, c), listOf("未分组", "G1"), "未分组")
+
+        assertEquals(listOf("b", "c", "a"), migrated.map { it.id })
+    }
+
 }

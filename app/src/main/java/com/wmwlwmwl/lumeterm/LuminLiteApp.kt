@@ -65,8 +65,12 @@ fun LuminLiteApp(
     var syncBusy by remember { mutableStateOf(false) }
     // 同步进行中又来了新请求（或被并发改动作废）：本轮结束后补跑一次
     var pendingAutoSync by remember { mutableStateOf(false) }
+    // 分组/服务器拖动进行中：此时同步结果不能接管列表，否则会覆盖尚未落盘的拖动结果
+    var dragOrderActive by remember { mutableStateOf(false) }
+    var dragSkippedSync by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val ungroupedLabel = stringResource(R.string.ungrouped)
     val recoveryPasswordFailedMessage = stringResource(R.string.recovery_password_failed_three_times)
     fun savePcRawFields(aiProviders: String, aiGlobalSettings: String) {
         aiProvidersRaw = aiProviders
@@ -119,6 +123,11 @@ fun LuminLiteApp(
         if (outcome.needsManualTombstoneConfirm) return
         // 同步期间本地被改过：旧快照结果作废，等补跑
         if (outcome.stale) return
+        // 拖动进行中不接管列表：松手后会把拖动结果写盘并重新同步
+        if (dragOrderActive) {
+            dragSkippedSync = true
+            return
+        }
         if (expectedQuickCommands != null && store.loadQuickCommandsRaw() != expectedQuickCommands) return
         connections = outcome.mergedConnections
         credentials = outcome.mergedCredentials
@@ -130,8 +139,12 @@ fun LuminLiteApp(
     var legacyOrderPushPending by remember { mutableStateOf(false) }
     /** 无法判定云端时，旧偏好只在本机生效，保留偏好下次启动重试。 */
     fun applyLegacyGroupOrderLocally(legacy: List<String>) {
-        connections = applyLegacyGroupOrder(store.loadConnections().ifEmpty { connections }, legacy)
+        connections = applyLegacyGroupOrder(store.loadConnections().ifEmpty { connections }, legacy, ungroupedLabel)
         store.saveConnections(connections)
+        // 记下判定基准：之后同步拉回的新顺序要与它比较，不能拿被替换后的本地顺序当基准
+        if (store.loadLegacyGroupOrderBaseline().isEmpty()) {
+            store.saveLegacyGroupOrderBaseline(connections.map { it.id })
+        }
     }
     /**
      * 先拉后推：启动同步完成后再判定旧分组顺序。
@@ -139,16 +152,22 @@ fun LuminLiteApp(
      */
     fun resolveLegacyGroupOrderAfterSync(legacy: List<String>, beforeIds: List<String>, outcome: SyncHelper.SyncOutcome?) {
         if (legacy.isEmpty()) return
+        // 等同步期间用户可能已手动拖动排序并清除偏好：用户选择优先，不再套用旧偏好
+        if (store.loadPendingLegacyGroupOrder().isEmpty()) return
+        val baseline = store.loadLegacyGroupOrderBaseline().ifEmpty {
+            store.saveLegacyGroupOrderBaseline(beforeIds)
+            beforeIds
+        }
         if (outcome == null || outcome.failure != null || outcome.needsManualTombstoneConfirm || outcome.stale) {
             applyLegacyGroupOrderLocally(legacy)
             return
         }
-        if (!sameRelativeOrder(beforeIds, outcome.mergedConnections.map { it.id })) {
+        if (!sameRelativeOrder(baseline, outcome.mergedConnections.map { it.id })) {
             store.clearLegacyGroupOrder()
             return
         }
         val now = System.currentTimeMillis()
-        connections = applyLegacyGroupOrder(outcome.mergedConnections, legacy).map { it.copy(lastModified = now) }
+        connections = applyLegacyGroupOrder(outcome.mergedConnections, legacy, ungroupedLabel).map { it.copy(lastModified = now) }
         store.saveConnections(connections)
         store.clearLegacyGroupOrder()
         legacyOrderPushPending = true
@@ -364,6 +383,7 @@ fun LuminLiteApp(
         val outcome = try {
                 syncWithPasswordPrompt(
                     sync = {
+                        val benchmarkVersion = store.dataVersion()
                         SyncHelper.autoSync(
                             store,
                             store.loadConnections().ifEmpty { connections },
@@ -372,9 +392,11 @@ fun LuminLiteApp(
                             store.loadProxyNodes().ifEmpty { proxyNodes },
                             store.loadAiProvidersRaw().ifBlank { aiProvidersRaw },
                             store.loadAiGlobalSettingsRaw().ifBlank { aiGlobalSettingsRaw },
+                            benchmarkVersion = benchmarkVersion,
                         )
                     },
                     retry = { password ->
+                        val benchmarkVersion = store.dataVersion()
                         SyncHelper.syncWithRecoveryPassword(
                             store,
                             password,
@@ -384,6 +406,7 @@ fun LuminLiteApp(
                             store.loadProxyNodes().ifEmpty { proxyNodes },
                             store.loadAiProvidersRaw().ifBlank { aiProvidersRaw },
                             store.loadAiGlobalSettingsRaw().ifBlank { aiGlobalSettingsRaw },
+                            benchmarkVersion = benchmarkVersion,
                         )
                     },
                 )
@@ -420,6 +443,8 @@ fun LuminLiteApp(
     }
     fun triggerAutoSync(quickCommandsOverride: String = quickCommandsRaw) {
         if (store.loadAutoSyncEnabled()) {
+            // 先记代次再读列表：delay 期间的保存也要让本轮作废，否则旧列表会覆盖新改动
+            val benchmarkVersion = store.dataVersion()
             // 必须从磁盘读最新列表/墓碑；内存快照可能落后于刚写的删除
             val conns = store.loadConnections()
             val creds = store.loadCredentials()
@@ -430,8 +455,8 @@ fun LuminLiteApp(
             scope.launch {
                 delay(250)
                 val outcome = syncWithPasswordPrompt(
-                    sync = { SyncHelper.autoSync(store, conns, creds, quick, proxies, aiProviders, aiGlobalSettings) },
-                    retry = { password -> SyncHelper.syncWithRecoveryPassword(store, password, conns, creds, quick, proxies, aiProviders, aiGlobalSettings) },
+                    sync = { SyncHelper.autoSync(store, conns, creds, quick, proxies, aiProviders, aiGlobalSettings, benchmarkVersion = benchmarkVersion) },
+                    retry = { password -> SyncHelper.syncWithRecoveryPassword(store, password, conns, creds, quick, proxies, aiProviders, aiGlobalSettings, benchmarkVersion = benchmarkVersion) },
                 )
                 outcome?.let {
                     if (it.needsManualTombstoneConfirm) {
@@ -507,9 +532,9 @@ fun LuminLiteApp(
             it.host.contains(searchQuery, ignoreCase = true) ||
             it.username.contains(searchQuery, ignoreCase = true)
     }
-    val ungroupedLabel = stringResource(R.string.ungrouped)
-    // 分组顺序 = 连接列表里首次出现的顺序（未分组同样按位置参与），顺序即数据，不再单独存偏好
-    val groupedConnections = filteredConnections.groupBy { it.group.ifBlank { ungroupedLabel } }
+    // 分组顺序 = 连接列表里首次出现的顺序（未分组同样按位置参与），顺序即数据，不再单独存偏好。
+    // 分组身份直接用原始 group 字段（空串=未分组），与重排/迁移逻辑保持一致，仅显示时替换成标签
+    val groupedConnections = filteredConnections.groupBy { it.group }
     val orderedGroups = groupedConnections.keys.toList()
 
     var collapsedBeforeGroupDrag by remember { mutableStateOf<List<String>?>(null) }
@@ -523,7 +548,7 @@ fun LuminLiteApp(
         val fromGroup = fromKey.removePrefix("group-")
         val toGroup = toKey.removePrefix("group-")
         // 基于完整连接列表换位，避免搜索态拖拽把未命中搜索的分组丢掉
-        val byGroup = connections.groupBy { it.group.ifBlank { ungroupedLabel } }
+        val byGroup = connections.groupBy { it.group }
         val fullOrder = byGroup.keys.toMutableList()
         val fromIndex = fullOrder.indexOf(fromGroup)
         val toIndex = fullOrder.indexOf(toGroup)
@@ -535,17 +560,19 @@ fun LuminLiteApp(
     // 长按拖拽句柄会长期持有回调闭包，组合时捕获的 orderedGroups 可能已过期，
     // 因此拖拽开始/结束一律按实时状态重新推导，避免比较失真导致顺序没写盘
     fun currentGroupOrder(): List<String> =
-        connections.groupBy { it.group.ifBlank { ungroupedLabel } }.keys.toList()
+        connections.groupBy { it.group }.keys.toList()
     fun collapseAllGroupsForDrag() {
         if (collapsedBeforeGroupDrag == null) {
             collapsedBeforeGroupDrag = collapsedGroups.toList()
             groupOrderBeforeDrag = currentGroupOrder()
+            dragOrderActive = true
         }
         val groups = currentGroupOrder()
         collapsedGroups.clear()
         collapsedGroups.addAll(groups)
     }
     fun restoreGroupsAfterDrag() {
+        dragOrderActive = false
         collapsedBeforeGroupDrag?.let { previous ->
             collapsedGroups.clear()
             collapsedGroups.addAll(previous)
@@ -553,7 +580,15 @@ fun LuminLiteApp(
         collapsedBeforeGroupDrag = null
         val before = groupOrderBeforeDrag
         groupOrderBeforeDrag = null
-        if (before == null || before == currentGroupOrder()) return
+        if (before == null || before == currentGroupOrder()) {
+            // 拖动期间被跳过的同步结果：松手后补一次同步
+            if (dragSkippedSync) {
+                dragSkippedSync = false
+                triggerAutoSync()
+            }
+            return
+        }
+        dragSkippedSync = false
         // 用户主动重排优先于待判定的旧偏好
         store.clearLegacyGroupOrder()
         // 重排即数据：bump lastModified 后写盘，让同步把新顺序带到其它端
@@ -563,12 +598,24 @@ fun LuminLiteApp(
         triggerAutoSync()
     }
     fun beginServerOrderDrag() {
-        if (serverOrderBeforeDrag == null) serverOrderBeforeDrag = connections.map { it.id }
+        if (serverOrderBeforeDrag == null) {
+            serverOrderBeforeDrag = connections.map { it.id }
+            dragOrderActive = true
+        }
     }
     fun persistServerOrderAfterDrag() {
+        dragOrderActive = false
         val before = serverOrderBeforeDrag ?: return
         serverOrderBeforeDrag = null
-        if (before == connections.map { it.id }) return
+        if (before == connections.map { it.id }) {
+            // 拖动期间被跳过的同步结果：松手后补一次同步
+            if (dragSkippedSync) {
+                dragSkippedSync = false
+                triggerAutoSync()
+            }
+            return
+        }
+        dragSkippedSync = false
         // 用户主动重排优先于待判定的旧偏好
         store.clearLegacyGroupOrder()
         // 组内重排同样 bump lastModified 写盘，让同步把新顺序带到其它端
@@ -967,7 +1014,12 @@ fun LuminLiteApp(
             // 与 PC 一致：克隆预填全部字段，id 置空走新增
             onClone = { conn -> navigateTo(AppScreen.ConnectionEdit(conn.copy(id = ""))) },
             onDelete = { conn -> pendingDeleteConnection = conn },
-            onMoveServer = { id, targetId -> connections = moveConnectionAdjacent(connections, id, targetId) },
+            onMoveServer = { id, targetId ->
+                val next = moveConnectionAdjacent(connections, id, targetId)
+                val moved = next != connections
+                connections = next
+                moved
+            },
             onServerDragStarted = { beginServerOrderDrag() },
             onServerDragStopped = { persistServerOrderAfterDrag() },
             onGroupDragStarted = { collapseAllGroupsForDrag() },
@@ -983,7 +1035,7 @@ fun LuminLiteApp(
             initial = editing,
             credentials = credentials,
             proxyNodes = proxyNodes,
-            groups = orderedGroups.filter { it != ungroupedLabel },
+            groups = orderedGroups.filter { it.isNotBlank() },
             onCancel = {
                 if (previousScreen == AppScreen.Credentials) navigateBack(AppScreen.Home)
                 else navigateHome()

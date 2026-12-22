@@ -733,7 +733,8 @@ object SyncHelper {
         aiProvidersRaw: String = store.loadAiProvidersRaw(),
         aiGlobalSettingsRaw: String = store.loadAiGlobalSettingsRaw(),
         trustInteraction: SyncTrustInteraction? = null,
-    ): SyncOutcome = sync(store, store.loadRecoveryPassword(), false, connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction)
+        benchmarkVersion: Long? = null,
+    ): SyncOutcome = sync(store, store.loadRecoveryPassword(), false, connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction, benchmarkVersion)
 
     suspend fun syncWithRecoveryPassword(
         store: LocalStore,
@@ -745,7 +746,8 @@ object SyncHelper {
         aiProvidersRaw: String = store.loadAiProvidersRaw(),
         aiGlobalSettingsRaw: String = store.loadAiGlobalSettingsRaw(),
         trustInteraction: SyncTrustInteraction? = null,
-    ): SyncOutcome = sync(store, recoveryPassword, true, connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction)
+        benchmarkVersion: Long? = null,
+    ): SyncOutcome = sync(store, recoveryPassword, true, connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction, benchmarkVersion)
 
     private suspend fun sync(
         store: LocalStore,
@@ -758,6 +760,7 @@ object SyncHelper {
         aiProvidersRaw: String,
         aiGlobalSettingsRaw: String,
         trustInteraction: SyncTrustInteraction?,
+        benchmarkVersion: Long?,
     ): SyncOutcome = withContext(Dispatchers.IO) {
         if (!syncRunning.compareAndSet(false, true)) {
             return@withContext SyncOutcome("skip", connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, SyncInProgressException())
@@ -767,10 +770,12 @@ object SyncHelper {
             if (providers.isEmpty()) {
                 return@withContext SyncOutcome("skip", connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, IllegalStateException("未配置同步后端"))
             }
+            // 基准代次由读取列表的一方给出（调用前采样），这里的兜底采样只覆盖未传基准的调用方
+            val version = benchmarkVersion ?: store.dataVersion()
             if (store.loadSyncMode() == "all") {
-                syncAllProviders(store, providers, connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction, recoveryPassword, saveCandidatePassword)
+                syncAllProviders(store, providers, connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction, recoveryPassword, saveCandidatePassword, version)
             } else {
-                syncFromProvider(store, providers.first(), connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction, recoveryPassword, saveCandidatePassword)
+                syncFromProvider(store, providers.first(), connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction, recoveryPassword, saveCandidatePassword, version)
             }
         } finally {
             syncRunning.set(false)
@@ -789,9 +794,12 @@ object SyncHelper {
         trustInteraction: SyncTrustInteraction?,
         recoveryPassword: String,
         saveCandidatePassword: Boolean,
+        version: Long,
     ): SyncOutcome {
-        // 记下读取本地数据前的写入代次，回写/上传前比对，避免旧快照覆盖同步期间的新改动
-        val version = store.dataVersion()
+        val staleOutcome = SyncOutcome(
+            "skip", connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw,
+            stale = true,
+        )
         val targets = try {
             providers.map { provider ->
                 val (instance, maxBackups) = providerInstance(store, provider, trustInteraction)
@@ -829,19 +837,24 @@ object SyncHelper {
         val lastSyncTime = store.loadLastSyncTimeMin(providers)
         val plan = planSync(local, remotes, lastSyncTime, syncTime)
         // 同步期间本地数据又被改过：旧快照回写/上传会覆盖新改动，放弃并让上层补跑
-        if (store.dataVersion() != version) {
-            return SyncOutcome(
-                "skip", connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw,
-                stale = true,
-            )
-        }
+        if (store.dataVersion() != version) return staleOutcome
         val uploaded = mutableListOf<Triple<SyncProvider, String, Int>>()
         try {
             plan.uploadIndexes.forEach { index ->
                 val (_, instance, maxBackups) = targets[index]
                 uploaded += Triple(instance, uploadSnapshot(instance, plan.snapshot, recoveryPassword), maxBackups)
             }
-            check(store.saveSnapshot(plan.snapshot, syncTime)) { "本地同步快照保存失败" }
+            // 上传耗时期间本地可能又被改过：代次变了就回滚云端文件并放弃本轮
+            if (store.dataVersion() != version) {
+                uploaded.forEach { (instance, name, _) -> runCatching { instance.deleteBackup(name) } }
+                return staleOutcome
+            }
+            // 代次核对与提交同一临界区：期间保存过新改动就拒绝写回旧快照
+            if (!store.saveSnapshot(plan.snapshot, syncTime, expectVersion = version)) {
+                uploaded.forEach { (instance, name, _) -> runCatching { instance.deleteBackup(name) } }
+                if (store.dataVersion() != version) return staleOutcome
+                throw IllegalStateException("本地同步快照保存失败")
+            }
             store.saveLastSyncTimes(providers, syncTime)
             if (saveCandidatePassword) store.saveRecoveryPassword(recoveryPassword)
         } catch (failure: Throwable) {
@@ -866,8 +879,12 @@ object SyncHelper {
         trustInteraction: SyncTrustInteraction?,
         recoveryPassword: String,
         saveCandidatePassword: Boolean,
+        version: Long,
     ): SyncOutcome = withContext(Dispatchers.IO) {
-        val version = store.dataVersion()
+        val staleOutcome = SyncOutcome(
+            "skip", connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw,
+            stale = true,
+        )
         val lastSyncTime = store.loadLastSyncTime(provider)
         val (instance, maxBackups) = try {
             providerInstance(store, provider, trustInteraction)
@@ -901,16 +918,21 @@ object SyncHelper {
         val syncTime = System.currentTimeMillis()
         val plan = planSync(local, listOf(remoteSnap), lastSyncTime, syncTime)
         // 同步期间本地数据又被改过：旧快照回写/上传会覆盖新改动，放弃并让上层补跑
-        if (store.dataVersion() != version) {
-            return@withContext SyncOutcome(
-                "skip", connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw,
-                stale = true,
-            )
-        }
+        if (store.dataVersion() != version) return@withContext staleOutcome
         var uploadedName: String? = null
         try {
             if (plan.uploadIndexes.isNotEmpty()) uploadedName = uploadSnapshot(instance, plan.snapshot, recoveryPassword)
-            check(store.saveSnapshot(plan.snapshot, syncTime, provider)) { "本地同步快照保存失败" }
+            // 上传耗时期间本地可能又被改过：代次变了就回滚云端文件并放弃本轮
+            if (store.dataVersion() != version) {
+                uploadedName?.let { runCatching { instance.deleteBackup(it) } }
+                return@withContext staleOutcome
+            }
+            // 代次核对与提交同一临界区：期间保存过新改动就拒绝写回旧快照
+            if (!store.saveSnapshot(plan.snapshot, syncTime, provider, expectVersion = version)) {
+                uploadedName?.let { runCatching { instance.deleteBackup(it) } }
+                if (store.dataVersion() != version) return@withContext staleOutcome
+                throw IllegalStateException("本地同步快照保存失败")
+            }
             store.saveLastSyncTime(provider, syncTime)
             if (saveCandidatePassword) store.saveRecoveryPassword(recoveryPassword)
         } catch (failure: Throwable) {

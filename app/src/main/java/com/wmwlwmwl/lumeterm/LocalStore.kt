@@ -56,6 +56,8 @@ class LocalStore(context: Context) {
     private val prefs = context.getSharedPreferences("lumin_lite", Context.MODE_PRIVATE)
     // 同步类数据（连接/凭据/代理/AI/快捷命令）写入代次：同步开始后若变化，说明期间本地被改过
     private val syncDataVersion = java.util.concurrent.atomic.AtomicLong(0)
+    // 代次核对与提交同一临界区：同步回写旧快照时不能插进用户刚完成的保存
+    private val dataLock = Any()
 
     fun dataVersion(): Long = syncDataVersion.get()
 
@@ -106,84 +108,119 @@ class LocalStore(context: Context) {
         }
     }
 
-    fun saveSnapshot(snapshot: SyncSnapshot, lastSyncTime: Long? = null, lastSyncProvider: String? = null): Boolean {
-        val editor = prefs.edit()
-            .putString("connections_enc", encryptSecret(connectionsToJson(snapshot.connections)))
-            .putString("credentials_enc", encryptSecret(credentialsToJson(snapshot.credentials)))
-            .putString("proxy_nodes_enc", encryptSecret(proxyNodesToJson(snapshot.proxyNodes)))
-            .putString("quick_commands_enc", snapshot.quickCommands.takeIf { it.isNotBlank() }?.let(::encryptSecret).orEmpty())
-            .putString("ai_providers_enc", snapshot.aiProvidersRaw.takeIf { it.isNotBlank() }?.let(::encryptSecret).orEmpty())
-            .putString("ai_global_settings_enc", snapshot.aiGlobalSettingsRaw.takeIf { it.isNotBlank() }?.let(::encryptSecret).orEmpty())
-            .putString(
-                "sync_tombstones",
-                tombstonesStoreToJson(
-                    snapshot.deletedConnections,
-                    snapshot.deletedCredentials,
-                    maxOf(snapshot.tombstonePrunedBefore, loadTombstonePrunedBefore()),
-                ),
-            )
-            .putLong("snapshot_time", snapshot.snapshotTime)
-            .remove("connections").remove("credentials").remove("proxy_nodes")
-            .remove("quick_commands").remove("ai_providers").remove("ai_global_settings")
-        lastSyncTime?.let { ts ->
-            val provider = lastSyncProvider?.trim().orEmpty()
-            if (provider.isNotBlank()) {
-                putLastSyncTime(editor, provider, ts)
-            } else {
-                // 兼容旧调用：无 provider 时只写 max 展示值
-                editor.putLong("last_sync_time", ts)
+    fun saveSnapshot(
+        snapshot: SyncSnapshot,
+        lastSyncTime: Long? = null,
+        lastSyncProvider: String? = null,
+        expectVersion: Long? = null,
+    ): Boolean {
+        synchronized(dataLock) {
+            // 代次核对与写入同一临界区：期间用户保存过连接/排序就拒绝，避免旧快照覆盖新改动
+            if (expectVersion != null && syncDataVersion.get() != expectVersion) return false
+            val editor = prefs.edit()
+                .putString("connections_enc", encryptSecret(connectionsToJson(snapshot.connections)))
+                .putString("credentials_enc", encryptSecret(credentialsToJson(snapshot.credentials)))
+                .putString("proxy_nodes_enc", encryptSecret(proxyNodesToJson(snapshot.proxyNodes)))
+                .putString("quick_commands_enc", snapshot.quickCommands.takeIf { it.isNotBlank() }?.let(::encryptSecret).orEmpty())
+                .putString("ai_providers_enc", snapshot.aiProvidersRaw.takeIf { it.isNotBlank() }?.let(::encryptSecret).orEmpty())
+                .putString("ai_global_settings_enc", snapshot.aiGlobalSettingsRaw.takeIf { it.isNotBlank() }?.let(::encryptSecret).orEmpty())
+                .putString(
+                    "sync_tombstones",
+                    tombstonesStoreToJson(
+                        snapshot.deletedConnections,
+                        snapshot.deletedCredentials,
+                        maxOf(snapshot.tombstonePrunedBefore, loadTombstonePrunedBefore()),
+                    ),
+                )
+                .putLong("snapshot_time", snapshot.snapshotTime)
+                .remove("connections").remove("credentials").remove("proxy_nodes")
+                .remove("quick_commands").remove("ai_providers").remove("ai_global_settings")
+            lastSyncTime?.let { ts ->
+                val provider = lastSyncProvider?.trim().orEmpty()
+                if (provider.isNotBlank()) {
+                    putLastSyncTime(editor, provider, ts)
+                } else {
+                    // 兼容旧调用：无 provider 时只写 max 展示值
+                    editor.putLong("last_sync_time", ts)
+                }
             }
+            return editor.commit()
         }
-        return editor.commit()
     }
 
     fun loadConnections(): List<Connection> = connectionsFromJson(loadSensitive("connections"))
 
     fun saveConnections(connections: List<Connection>) {
-        saveSensitive("connections", connectionsToJson(connections))
-        bumpSyncDataVersion()
+        synchronized(dataLock) {
+            saveSensitive("connections", connectionsToJson(connections))
+            bumpSyncDataVersion()
+        }
     }
 
     fun loadCredentials(): List<Credential> = credentialsFromJson(loadSensitive("credentials"))
 
     fun saveCredentials(credentials: List<Credential>) {
-        saveSensitive("credentials", credentialsToJson(credentials))
-        bumpSyncDataVersion()
+        synchronized(dataLock) {
+            saveSensitive("credentials", credentialsToJson(credentials))
+            bumpSyncDataVersion()
+        }
     }
 
     fun loadProxyNodes(): List<ProxyNode> = proxyNodesFromJson(loadSensitive("proxy_nodes"))
 
     fun saveProxyNodes(proxyNodes: List<ProxyNode>) {
-        saveSensitive("proxy_nodes", proxyNodesToJson(proxyNodes))
-        bumpSyncDataVersion()
+        synchronized(dataLock) {
+            saveSensitive("proxy_nodes", proxyNodesToJson(proxyNodes))
+            bumpSyncDataVersion()
+        }
     }
 
     fun loadQuickCommandsRaw(): String = loadSensitive("quick_commands")
 
     fun saveQuickCommandsRaw(json: String) {
-        saveSensitive("quick_commands", json)
-        bumpSyncDataVersion()
+        synchronized(dataLock) {
+            saveSensitive("quick_commands", json)
+            bumpSyncDataVersion()
+        }
     }
 
     fun loadAiProvidersRaw(): String = loadSensitive("ai_providers")
 
     fun saveAiProvidersRaw(raw: String) {
-        saveSensitive("ai_providers", raw)
-        bumpSyncDataVersion()
+        synchronized(dataLock) {
+            saveSensitive("ai_providers", raw)
+            bumpSyncDataVersion()
+        }
     }
 
     fun loadAiGlobalSettingsRaw(): String = loadSensitive("ai_global_settings")
 
     fun saveAiGlobalSettingsRaw(raw: String) {
-        saveSensitive("ai_global_settings", raw)
-        bumpSyncDataVersion()
+        synchronized(dataLock) {
+            saveSensitive("ai_global_settings", raw)
+            bumpSyncDataVersion()
+        }
     }
 
     /** 旧版分组顺序偏好（待同步判定后再决定采用或放弃）。 */
     fun loadPendingLegacyGroupOrder(): List<String> = loadGroupOrder()
 
+    /** 旧偏好迁移的判定基准：首次判定时的本地连接 ID 顺序，避免后续拉到的新顺序被当成“没变”。 */
+    fun loadLegacyGroupOrderBaseline(): List<String> {
+        val json = prefs.getString("group_order_baseline", "") ?: ""
+        if (json.isBlank()) return emptyList()
+        val array = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+        return List(array.length()) { array.optString(it) }.filter { it.isNotBlank() }
+    }
+
+    fun saveLegacyGroupOrderBaseline(ids: List<String>) {
+        val array = JSONArray()
+        ids.forEach { array.put(it) }
+        prefs.edit().putString("group_order_baseline", array.toString()).apply()
+    }
+
     fun clearLegacyGroupOrder() {
-        prefs.edit().remove("group_order").apply()
+        prefs.edit().remove("group_order").remove("group_order_baseline").apply()
     }
 
     private fun loadGroupOrder(): List<String> {

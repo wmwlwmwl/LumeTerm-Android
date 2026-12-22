@@ -513,13 +513,20 @@ fun mergeImportedSnapshot(
 /**
  * 旧版本地分组顺序（仅分组名列表）一次性迁移：仅调整本机列表顺序，不改 lastModified，
  * 避免旧偏好冒充最新时间戳覆盖其它端已排好的顺序；能否传播交给后续同步按较新一侧决定。
- * 此后顺序完全以连接列表为准，空串代表未分组。
+ * 此后顺序完全以连接列表为准，空串代表未分组；旧版把未分组的本地化标签当分组键保存，
+ * 传入 ungroupedLabel 就能把它还原成未分组原本的位置，而不是固定追加到末尾。
  */
-fun applyLegacyGroupOrder(connections: List<Connection>, legacyGroups: List<String>): List<Connection> {
+fun applyLegacyGroupOrder(connections: List<Connection>, legacyGroups: List<String>, ungroupedLabel: String = ""): List<Connection> {
     val groups = connections.groupBy { it.group }
-    val ordered = legacyGroups.distinct().filter { it.isNotBlank() && it in groups }
+    val legacyOrder = legacyGroups
+        .map { if (ungroupedLabel.isNotEmpty() && it == ungroupedLabel) "" else it }
+        .distinct()
+    val ordered = legacyOrder.filter { it in groups }
     val unordered = groups.keys.filter { it.isNotBlank() && it !in ordered }.sortedBy { it.lowercase() }
-    return (ordered + unordered).flatMap { groups[it].orEmpty() } + groups[""].orEmpty()
+    val appendUngrouped = if ("" in ordered) emptyList() else groups[""].orEmpty()
+    return ordered.flatMap { groups[it].orEmpty() } +
+        unordered.flatMap { groups[it].orEmpty() } +
+        appendUngrouped
 }
 
 /**
