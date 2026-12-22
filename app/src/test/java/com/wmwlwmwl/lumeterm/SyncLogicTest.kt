@@ -443,14 +443,25 @@ class SyncLogicTest {
             snapshotTime = 1,
         )
         val second = first.copy(
-            connections = first.connections.reversed(),
             aiProvidersRaw = """[{"id":"two"},{"nested":{"b":2,"a":1},"id":"one"}]""",
             aiGlobalSettingsRaw = """{"nested":{"y":null,"x":true},"a":1}""",
             snapshotTime = 999,
         )
 
         assertTrue(SyncHelper.snapshotBusinessEqual(first, second))
+        // 连接顺序即数据：仅顺序不同也必须判不等，否则纯顺序差异永远不会触发上传
+        assertTrue(!SyncHelper.snapshotBusinessEqual(first, second.copy(connections = first.connections.reversed())))
         assertTrue(!SyncHelper.snapshotBusinessEqual(first.copy(quickCommands = """[{"name":"a"},{"name":"b"}]"""), second.copy(quickCommands = """[{"name":"b"},{"name":"a"}]""")))
+    }
+
+    @Test
+    fun reorderLatestConnectionsKeepsServersFetchedDuringDrag() {
+        fun conn(id: String, lm: Long = 1) = Connection(id, id, "$id.example", username = "root", lastModified = lm)
+        val latest = listOf(conn("a", 10), conn("b", 10), conn("x", 150))
+        // 拖动开始时的旧内存列表不含同步期间新拉到的 x，松手保存不能把它丢掉
+        val draggedMemory = listOf(conn("b"), conn("a"))
+
+        assertEquals(listOf("b", "a", "x"), reorderLatestConnections(latest, draggedMemory).map { it.id })
     }
 
     @Test

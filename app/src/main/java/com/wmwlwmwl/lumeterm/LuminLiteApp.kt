@@ -139,12 +139,15 @@ fun LuminLiteApp(
     var legacyOrderPushPending by remember { mutableStateOf(false) }
     /** 无法判定云端时，旧偏好只在本机生效，保留偏好下次启动重试。 */
     fun applyLegacyGroupOrderLocally(legacy: List<String>) {
-        connections = applyLegacyGroupOrder(store.loadConnections().ifEmpty { connections }, legacy, ungroupedLabel)
-        store.saveConnections(connections)
-        // 记下判定基准：之后同步拉回的新顺序要与它比较，不能拿被替换后的本地顺序当基准
+        // 拖动中的排序优先，等松手后由拖动流程写盘/清偏好
+        if (dragOrderActive) return
+        val current = store.loadConnections().ifEmpty { connections }
+        // 基准记“应用旧偏好之前”的本地顺序：记应用后的会把自写顺序误当云端重排
         if (store.loadLegacyGroupOrderBaseline().isEmpty()) {
-            store.saveLegacyGroupOrderBaseline(connections.map { it.id })
+            store.saveLegacyGroupOrderBaseline(current.map { it.id })
         }
+        connections = applyLegacyGroupOrder(current, legacy, ungroupedLabel)
+        store.saveConnections(connections)
     }
     /**
      * 先拉后推：启动同步完成后再判定旧分组顺序。
@@ -152,6 +155,8 @@ fun LuminLiteApp(
      */
     fun resolveLegacyGroupOrderAfterSync(legacy: List<String>, beforeIds: List<String>, outcome: SyncHelper.SyncOutcome?) {
         if (legacy.isEmpty()) return
+        // 拖动中的排序优先：不要在处理结果时重设/保存 connections
+        if (dragOrderActive) return
         // 等同步期间用户可能已手动拖动排序并清除偏好：用户选择优先，不再套用旧偏好
         if (store.loadPendingLegacyGroupOrder().isEmpty()) return
         val baseline = store.loadLegacyGroupOrderBaseline().ifEmpty {
@@ -591,9 +596,11 @@ fun LuminLiteApp(
         dragSkippedSync = false
         // 用户主动重排优先于待判定的旧偏好
         store.clearLegacyGroupOrder()
-        // 重排即数据：bump lastModified 后写盘，让同步把新顺序带到其它端
+        // 重排即数据：bump lastModified 后写盘，让同步把新顺序带到其它端。
+        // 拖动期间同步可能已把新列表落盘：把拖动顺序套到最新磁盘列表上，不能拿旧整表覆盖
         val now = System.currentTimeMillis()
-        connections = connections.map { it.copy(lastModified = now) }
+        connections = reorderLatestConnections(store.loadConnections().ifEmpty { connections }, connections)
+            .map { it.copy(lastModified = now) }
         store.saveConnections(connections)
         triggerAutoSync()
     }
@@ -618,9 +625,11 @@ fun LuminLiteApp(
         dragSkippedSync = false
         // 用户主动重排优先于待判定的旧偏好
         store.clearLegacyGroupOrder()
-        // 组内重排同样 bump lastModified 写盘，让同步把新顺序带到其它端
+        // 组内重排同样 bump lastModified 写盘，让同步把新顺序带到其它端；
+        // 拖动期间同步可能已把新列表落盘：把拖动顺序套到最新磁盘列表上，不能拿旧整表覆盖
         val now = System.currentTimeMillis()
-        connections = connections.map { it.copy(lastModified = now) }
+        connections = reorderLatestConnections(store.loadConnections().ifEmpty { connections }, connections)
+            .map { it.copy(lastModified = now) }
         store.saveConnections(connections)
         triggerAutoSync()
     }

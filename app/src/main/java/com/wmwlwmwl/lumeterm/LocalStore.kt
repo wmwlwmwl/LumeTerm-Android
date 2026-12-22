@@ -53,11 +53,14 @@ data class SftpConfig(
 )
 
 class LocalStore(context: Context) {
+    companion object {
+        // 进程级共享：Activity 重建（如切换语言）后新旧 LocalStore 实例仍共用同一代次与锁
+        private val syncDataVersion = java.util.concurrent.atomic.AtomicLong(0)
+        // 代次核对与提交同一临界区：同步回写旧快照时不能插进用户刚完成的保存
+        private val dataLock = Any()
+    }
+
     private val prefs = context.getSharedPreferences("lumin_lite", Context.MODE_PRIVATE)
-    // 同步类数据（连接/凭据/代理/AI/快捷命令）写入代次：同步开始后若变化，说明期间本地被改过
-    private val syncDataVersion = java.util.concurrent.atomic.AtomicLong(0)
-    // 代次核对与提交同一临界区：同步回写旧快照时不能插进用户刚完成的保存
-    private val dataLock = Any()
 
     fun dataVersion(): Long = syncDataVersion.get()
 

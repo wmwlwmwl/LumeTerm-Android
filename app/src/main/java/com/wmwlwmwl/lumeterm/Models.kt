@@ -550,6 +550,18 @@ fun moveConnectionAdjacent(connections: List<Connection>, serverId: String, targ
     return result
 }
 
+/**
+ * 把内存里的拖动顺序套用到最新连接列表：已知项按内存（拖动后）顺序排，最新列表里
+ * 同步新取得的项按原相对顺序追加在末尾，内存里已不存在的项丢弃。
+ * 拖动期间同步可能已把新列表落盘，松手保存不能拿拖动开始时的旧整表覆盖它。
+ */
+fun reorderLatestConnections(latest: List<Connection>, orderedMemory: List<Connection>): List<Connection> {
+    val rank = orderedMemory.mapIndexed { index, conn -> conn.id to index }.toMap()
+    val known = latest.filter { it.id in rank }.sortedBy { rank.getValue(it.id) }
+    val added = latest.filter { it.id !in rank }
+    return known + added
+}
+
 /** 仅比较两侧共同 ID 的相对顺序是否一致，用于判断同步是否采用了远端顺序。 */
 fun sameRelativeOrder(before: List<String>, after: List<String>): Boolean {
     val afterSet = after.toSet()

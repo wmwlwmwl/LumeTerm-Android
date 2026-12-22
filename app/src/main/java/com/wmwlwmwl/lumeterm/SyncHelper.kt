@@ -660,8 +660,8 @@ object SyncHelper {
     }
 
     internal fun snapshotBusinessEqual(a: SyncSnapshot, b: SyncSnapshot): Boolean =
-        a.connections.map { it.normalizedForSync() }.associateBy { it.id } ==
-            b.connections.map { it.normalizedForSync() }.associateBy { it.id } &&
+        // 连接顺序即数据：按有序规范化列表比较，顺序不同要触发上传，不能转 Map 忽略顺序
+        a.connections.map { it.normalizedForSync() } == b.connections.map { it.normalizedForSync() } &&
             a.credentials.map { it.normalizedForSync() }.associateBy { it.id } ==
             b.credentials.map { it.normalizedForSync() }.associateBy { it.id } &&
             a.proxyNodes.associateBy { it.id } == b.proxyNodes.associateBy { it.id } &&
