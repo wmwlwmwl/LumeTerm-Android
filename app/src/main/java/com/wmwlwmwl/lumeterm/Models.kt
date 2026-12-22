@@ -511,15 +511,15 @@ fun mergeImportedSnapshot(
 }
 
 /**
- * 旧版本地分组顺序（仅分组名列表）一次性迁移：按旧顺序重排连接并 bump lastModified，
- * 让顺序随同步传播。此后顺序完全以连接列表为准，空串代表未分组。
+ * 旧版本地分组顺序（仅分组名列表）一次性迁移：仅调整本机列表顺序，不改 lastModified，
+ * 避免旧偏好冒充最新时间戳覆盖其它端已排好的顺序；能否传播交给后续同步按较新一侧决定。
+ * 此后顺序完全以连接列表为准，空串代表未分组。
  */
-fun applyLegacyGroupOrder(connections: List<Connection>, legacyGroups: List<String>, now: Long): List<Connection> {
+fun applyLegacyGroupOrder(connections: List<Connection>, legacyGroups: List<String>): List<Connection> {
     val groups = connections.groupBy { it.group }
     val ordered = legacyGroups.distinct().filter { it.isNotBlank() && it in groups }
     val unordered = groups.keys.filter { it.isNotBlank() && it !in ordered }.sortedBy { it.lowercase() }
-    val result = (ordered + unordered).flatMap { groups[it].orEmpty() } + groups[""].orEmpty()
-    return result.map { it.copy(lastModified = now) }
+    return (ordered + unordered).flatMap { groups[it].orEmpty() } + groups[""].orEmpty()
 }
 
 /**

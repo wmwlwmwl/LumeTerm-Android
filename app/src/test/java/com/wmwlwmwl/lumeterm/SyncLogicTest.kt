@@ -770,11 +770,12 @@ class SyncLogicTest {
         val c = Connection("c", "c", "c.example", username = "root", group = "G1", lastModified = 1)
         val d = Connection("d", "d", "d.example", username = "root", group = "G2", lastModified = 1)
 
-        val migrated = applyLegacyGroupOrder(listOf(a, b, c, d), listOf("G1"), now = 900)
+        val migrated = applyLegacyGroupOrder(listOf(a, b, c, d), listOf("G1"))
 
         // G1（旧顺序）→ G2（按名称）→ 未分组放最后，组内保持原顺序
         assertEquals(listOf("c", "a", "d", "b"), migrated.map { it.id })
-        assertTrue(migrated.all { it.lastModified == 900L })
+        // 迁移不得改 lastModified，否则旧偏好会冒充最新覆盖其它端已排好的顺序
+        assertTrue(migrated.all { it.lastModified == 1L })
     }
 
 }

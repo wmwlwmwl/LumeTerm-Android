@@ -153,11 +153,11 @@ class LocalStore(context: Context) {
 
     fun saveAiGlobalSettingsRaw(raw: String) = saveSensitive("ai_global_settings", raw)
 
-    /** 旧版分组顺序偏好迁移：写回连接顺序后删除该偏好，之后顺序完全以连接列表为准。 */
+    /** 旧版分组顺序偏好迁移：仅调整本机顺序后删除该偏好，之后顺序完全以连接列表为准。 */
     fun migrateLegacyGroupOrder(connections: List<Connection>): List<Connection> {
         val legacy = loadGroupOrder()
         if (legacy.isEmpty()) return connections
-        val migrated = applyLegacyGroupOrder(connections, legacy, System.currentTimeMillis())
+        val migrated = applyLegacyGroupOrder(connections, legacy)
         saveConnections(migrated)
         prefs.edit().remove("group_order").apply()
         return migrated
