@@ -95,13 +95,20 @@ fun CompactConnectionRow(
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                 )
                 DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                    // 与 PC 端一致：密码复制/SSH 链接仅对密码认证（含密码凭证引用）的服务器显示，
+                    // 私钥认证时隐藏，避免「显示却必失败」和暴露遗留密码
+                    val isPasswordAuth = effective.authMethod == "password"
                     DropdownMenuItem(text = { Text(stringResource(R.string.connect)) }, onClick = { showMenu = false; onConnect() })
                     DropdownMenuItem(text = { Text(stringResource(R.string.edit)) }, onClick = { showMenu = false; onEdit() })
                     DropdownMenuItem(text = { Text(stringResource(R.string.clone)) }, onClick = { showMenu = false; onClone() })
                     DropdownMenuItem(text = { Text(stringResource(R.string.copy_ip)) }, onClick = { showMenu = false; copyText(conn.host) })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.copy_password)) }, onClick = { showMenu = false; copyPassword() })
+                    if (isPasswordAuth) {
+                        DropdownMenuItem(text = { Text(stringResource(R.string.copy_password)) }, onClick = { showMenu = false; copyPassword() })
+                    }
                     DropdownMenuItem(text = { Text(stringResource(R.string.copy_port)) }, onClick = { showMenu = false; copyText(conn.port.toString()) })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.copy_ssh_link)) }, onClick = { showMenu = false; copyText(buildSshLink(effective)) })
+                    if (isPasswordAuth) {
+                        DropdownMenuItem(text = { Text(stringResource(R.string.copy_ssh_link)) }, onClick = { showMenu = false; copyText(buildSshLink(effective)) })
+                    }
                     DropdownMenuItem(text = { Text(stringResource(R.string.delete)) }, onClick = { showMenu = false; onDelete() })
                 }
             }
