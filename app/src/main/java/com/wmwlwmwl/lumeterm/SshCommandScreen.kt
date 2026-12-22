@@ -16,9 +16,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -723,7 +728,13 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         (stateRef.shell ?: shell)?.resize(pendingColumns, pendingRows)
     }
 
-    Column(Modifier.fillMaxSize().background(LuminColors.TerminalBg)) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(LuminColors.TerminalBg)
+            // 底部统一让出导航条/手势条与输入法区域，避免系统小白条盖住终端最后几行
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)),
+    ) {
         val terminalBgArgb = LuminColors.TerminalBg.toArgb()
         val terminalFgArgb = LuminColors.TerminalText.toArgb()
         val terminalCursorArgb = LuminColors.TerminalCursor.toArgb()

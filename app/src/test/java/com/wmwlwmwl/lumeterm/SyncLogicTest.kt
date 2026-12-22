@@ -443,14 +443,25 @@ class SyncLogicTest {
             snapshotTime = 1,
         )
         val second = first.copy(
-            connections = first.connections.reversed(),
             aiProvidersRaw = """[{"id":"two"},{"nested":{"b":2,"a":1},"id":"one"}]""",
             aiGlobalSettingsRaw = """{"nested":{"y":null,"x":true},"a":1}""",
             snapshotTime = 999,
         )
 
         assertTrue(SyncHelper.snapshotBusinessEqual(first, second))
+        // 连接顺序即数据：仅顺序不同也必须判不等，否则纯顺序差异永远不会触发上传
+        assertTrue(!SyncHelper.snapshotBusinessEqual(first, second.copy(connections = first.connections.reversed())))
         assertTrue(!SyncHelper.snapshotBusinessEqual(first.copy(quickCommands = """[{"name":"a"},{"name":"b"}]"""), second.copy(quickCommands = """[{"name":"b"},{"name":"a"}]""")))
+    }
+
+    @Test
+    fun reorderLatestConnectionsKeepsServersFetchedDuringDrag() {
+        fun conn(id: String, lm: Long = 1) = Connection(id, id, "$id.example", username = "root", lastModified = lm)
+        val latest = listOf(conn("a", 10), conn("b", 10), conn("x", 150))
+        // 拖动开始时的旧内存列表不含同步期间新拉到的 x，松手保存不能把它丢掉
+        val draggedMemory = listOf(conn("b"), conn("a"))
+
+        assertEquals(listOf("b", "a", "x"), reorderLatestConnections(latest, draggedMemory).map { it.id })
     }
 
     @Test
@@ -728,6 +739,91 @@ class SyncLogicTest {
         val plan = SyncHelper.planSync(local, listOf(remote), lastSyncTime = 50, syncTime = 100)
         assertEquals("skip", plan.action)
         assertTrue(plan.uploadIndexes.isEmpty())
+    }
+
+    @Test
+    fun moveConnectionAdjacentReordersDownAndUp() {
+        fun conn(id: String) = Connection(id, id, "$id.example", username = "root")
+        val list = listOf(conn("a"), conn("b"), conn("c"))
+
+        // 向下拖到下一行：插到目标之后
+        assertEquals(listOf("b", "a", "c"), moveConnectionAdjacent(list, "a", "b").map { it.id })
+        // 向上拖到上一行：插到目标之前
+        assertEquals(listOf("a", "c", "b"), moveConnectionAdjacent(list, "c", "b").map { it.id })
+        // 跨多行向下（逐行换位两次）
+        val down = moveConnectionAdjacent(moveConnectionAdjacent(list, "a", "b"), "a", "c")
+        assertEquals(listOf("b", "c", "a"), down.map { it.id })
+    }
+
+    @Test
+    fun moveConnectionAdjacentSwapsWithinSameGroupSlots() {
+        // 交错分组：拖 a 到 c 只交换 G1 槽位，G2 的 b 保持原位，组位置不漂移
+        val list = listOf(
+            Connection("a", "a", "a.example", username = "root", group = "G1"),
+            Connection("b", "b", "b.example", username = "root", group = "G2"),
+            Connection("c", "c", "c.example", username = "root", group = "G1"),
+        )
+
+        assertEquals(listOf("c", "b", "a"), moveConnectionAdjacent(list, "a", "c").map { it.id })
+        // 跨组目标不在同组槽位 → 原样返回
+        assertEquals(listOf("a", "b", "c"), moveConnectionAdjacent(list, "a", "b").map { it.id })
+    }
+
+    @Test
+    fun sameRelativeOrderComparesOnlyCommonIds() {
+        // 共同 ID 相对顺序一致 → 视为本地顺序胜出（单侧新增项不影响判定）
+        assertTrue(sameRelativeOrder(listOf("a", "b"), listOf("a", "b", "x")))
+        // 远端把共同项换位 → 采用远端顺序
+        assertTrue(!sameRelativeOrder(listOf("a", "b"), listOf("b", "a")))
+        // 空集合不构成「远端更新」
+        assertTrue(sameRelativeOrder(emptyList(), listOf("x")))
+        assertTrue(sameRelativeOrder(listOf("a"), emptyList()))
+    }
+
+    @Test
+    fun mergeConnectionsOrderFollowsNewerSide() {
+        fun conn(id: String, lm: Long) = Connection(id, id, "$id.example", username = "root", lastModified = lm)
+        val local = listOf(conn("1", 100), conn("2", 100), conn("3", 100))
+        val remote = listOf(conn("3", 200), conn("1", 200), conn("2", 200))
+
+        // 远端重排会 bump 全部 lastModified，顺序骨架应取远端
+        assertEquals(
+            listOf("3", "1", "2"),
+            SyncHelper.mergeConnections(local, remote, 50).connections.map { it.id },
+        )
+        // 本地更新时顺序骨架仍取本地
+        val newerLocal = listOf(conn("1", 300), conn("2", 300), conn("3", 300))
+        assertEquals(
+            listOf("1", "2", "3"),
+            SyncHelper.mergeConnections(newerLocal, remote, 50).connections.map { it.id },
+        )
+    }
+
+    @Test
+    fun legacyGroupOrderMigratesIntoConnectionOrder() {
+        val a = Connection("a", "a", "a.example", username = "root", group = "G2", lastModified = 1)
+        val b = Connection("b", "b", "b.example", username = "root", lastModified = 1)
+        val c = Connection("c", "c", "c.example", username = "root", group = "G1", lastModified = 1)
+        val d = Connection("d", "d", "d.example", username = "root", group = "G2", lastModified = 1)
+
+        val migrated = applyLegacyGroupOrder(listOf(a, b, c, d), listOf("G1"))
+
+        // G1（旧顺序）→ G2（按名称）→ 未分组放最后，组内保持原顺序
+        assertEquals(listOf("c", "a", "d", "b"), migrated.map { it.id })
+        // 迁移不得改 lastModified，否则旧偏好会冒充最新覆盖其它端已排好的顺序
+        assertTrue(migrated.all { it.lastModified == 1L })
+    }
+
+    @Test
+    fun legacyGroupOrderKeepsUngroupedPositionFromLocalizedLabel() {
+        val a = Connection("a", "a", "a.example", username = "root", group = "G2", lastModified = 1)
+        val b = Connection("b", "b", "b.example", username = "root", lastModified = 1)
+        val c = Connection("c", "c", "c.example", username = "root", group = "G1", lastModified = 1)
+
+        // 旧版把未分组的本地化标签当分组键保存：应还原到原本位置而不是固定追加到末尾
+        val migrated = applyLegacyGroupOrder(listOf(a, b, c), listOf("未分组", "G1"), "未分组")
+
+        assertEquals(listOf("b", "c", "a"), migrated.map { it.id })
     }
 
 }

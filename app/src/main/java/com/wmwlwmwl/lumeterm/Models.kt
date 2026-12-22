@@ -510,6 +510,65 @@ fun mergeImportedSnapshot(
     )
 }
 
+/**
+ * 旧版本地分组顺序（仅分组名列表）一次性迁移：仅调整本机列表顺序，不改 lastModified，
+ * 避免旧偏好冒充最新时间戳覆盖其它端已排好的顺序；能否传播交给后续同步按较新一侧决定。
+ * 此后顺序完全以连接列表为准，空串代表未分组；旧版把未分组的本地化标签当分组键保存，
+ * 传入 ungroupedLabel 就能把它还原成未分组原本的位置，而不是固定追加到末尾。
+ */
+fun applyLegacyGroupOrder(connections: List<Connection>, legacyGroups: List<String>, ungroupedLabel: String = ""): List<Connection> {
+    val groups = connections.groupBy { it.group }
+    val legacyOrder = legacyGroups
+        .map { if (ungroupedLabel.isNotEmpty() && it == ungroupedLabel) "" else it }
+        .distinct()
+    val ordered = legacyOrder.filter { it in groups }
+    val unordered = groups.keys.filter { it.isNotBlank() && it !in ordered }.sortedBy { it.lowercase() }
+    val appendUngrouped = if ("" in ordered) emptyList() else groups[""].orEmpty()
+    return ordered.flatMap { groups[it].orEmpty() } +
+        unordered.flatMap { groups[it].orEmpty() } +
+        appendUngrouped
+}
+
+/**
+ * 把 serverId 移到 targetId 相邻位置以完成组内拖动排序：
+ * 向下拖时目标索引仍在原位置，插到其后；向上拖时插到其前。
+ * 只在同组连接占据的列表槽位内换位，避免移动其他分组的位置（分组顺序按首次出现推导）。
+ */
+fun moveConnectionAdjacent(connections: List<Connection>, serverId: String, targetId: String): List<Connection> {
+    val from = connections.indexOfFirst { it.id == serverId }
+    val to = connections.indexOfFirst { it.id == targetId }
+    if (from < 0 || to < 0 || from == to) return connections
+    val group = connections[from].group
+    val slots = connections.indices.filter { connections[it].group == group }
+    val groupItems = slots.map { connections[it] }.toMutableList()
+    val fromSlot = groupItems.indexOfFirst { it.id == serverId }
+    val toSlot = groupItems.indexOfFirst { it.id == targetId }
+    if (fromSlot < 0 || toSlot < 0) return connections
+    groupItems.add(toSlot, groupItems.removeAt(fromSlot))
+    val result = connections.toMutableList()
+    slots.forEachIndexed { i, idx -> result[idx] = groupItems[i] }
+    return result
+}
+
+/**
+ * 把内存里的拖动顺序套用到最新连接列表：已知项按内存（拖动后）顺序排，最新列表里
+ * 同步新取得的项按原相对顺序追加在末尾，内存里已不存在的项丢弃。
+ * 拖动期间同步可能已把新列表落盘，松手保存不能拿拖动开始时的旧整表覆盖它。
+ */
+fun reorderLatestConnections(latest: List<Connection>, orderedMemory: List<Connection>): List<Connection> {
+    val rank = orderedMemory.mapIndexed { index, conn -> conn.id to index }.toMap()
+    val known = latest.filter { it.id in rank }.sortedBy { rank.getValue(it.id) }
+    val added = latest.filter { it.id !in rank }
+    return known + added
+}
+
+/** 仅比较两侧共同 ID 的相对顺序是否一致，用于判断同步是否采用了远端顺序。 */
+fun sameRelativeOrder(before: List<String>, after: List<String>): Boolean {
+    val afterSet = after.toSet()
+    val beforeSet = before.toSet()
+    return before.filter { it in afterSet } == after.filter { it in beforeSet }
+}
+
 fun applyCredentials(connections: List<Connection>, root: JSONObject): List<Connection> {
     val credentials = syncSnapshotFromJson(root).credentials.associateBy { it.id }
     return connections.map { conn ->

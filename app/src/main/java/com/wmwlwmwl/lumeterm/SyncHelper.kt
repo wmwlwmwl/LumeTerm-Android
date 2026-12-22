@@ -84,6 +84,8 @@ object SyncHelper {
         /** AutoSync 首次接触后端且墓碑会静默删远端项时跳过，需用户手动合并确认 */
         val needsManualTombstoneConfirm: Boolean = false,
         val skipProvider: String = "",
+        /** 同步期间本地数据又被改过：本轮基于旧快照的结果作废，交给上层补跑 */
+        val stale: Boolean = false,
     ) {
         val error: String? get() = failure?.message
     }
@@ -157,6 +159,7 @@ object SyncHelper {
         var deleted = emptyMap<String, Long>()
         for (list in tombstones) deleted = mergeTombstoneMaps(deleted, tombstoneMap(list))
         val remoteMap = remote.associateBy { it.id }
+        val localMap = local.associateBy { it.id }
         val merged = mutableListOf<Connection>()
         val added = mutableSetOf<String>()
         val inferredTombs = mutableListOf<SyncTombstone>()
@@ -170,28 +173,35 @@ object SyncHelper {
             inferredTombs += SyncTombstone(key, at)
         }
 
+        // 顺序骨架取公共 ID 中 lastModified 较新的一侧：重排会 bump 所有连接的 lastModified，
+        // 因此对端合并时才会采用新顺序，而不是一直保留本地旧顺序。
+        var localMax = 0L
+        var remoteMax = 0L
         for (lc in local) {
-            if (lc.id in added) continue
-            val rc = remoteMap[lc.id]
-            if (rc != null) {
-                val chosen = if (rc.lastModified > lc.lastModified) rc else lc
-                if (!shouldDrop(chosen.id, chosen.lastModified, deleted)) merged += chosen
-            } else if (lc.lastModified > lastSyncTime && !shouldDrop(lc.id, lc.lastModified, deleted)) {
-                merged += lc
-            } else if (!shouldDrop(lc.id, lc.lastModified, deleted)) {
-                noteInferredDelete(lc.id, lc.lastModified)
-            }
-            added += lc.id
+            val rc = remoteMap[lc.id] ?: continue
+            if (lc.lastModified > localMax) localMax = lc.lastModified
+            if (rc.lastModified > remoteMax) remoteMax = rc.lastModified
         }
-        for (rc in remote) {
-            if (rc.id !in added) {
-                if (rc.lastModified > lastSyncTime && !shouldDrop(rc.id, rc.lastModified, deleted)) {
-                    merged += rc
-                } else if (!shouldDrop(rc.id, rc.lastModified, deleted)) {
-                    noteInferredDelete(rc.id, rc.lastModified)
-                }
-                added += rc.id
+        val remoteFirst = remoteMax > localMax
+        fun processConnection(conn: Connection, peerMap: Map<String, Connection>) {
+            if (conn.id in added) return
+            val peer = peerMap[conn.id]
+            if (peer != null) {
+                val chosen = if (peer.lastModified > conn.lastModified) peer else conn
+                if (!shouldDrop(chosen.id, chosen.lastModified, deleted)) merged += chosen
+            } else if (conn.lastModified > lastSyncTime && !shouldDrop(conn.id, conn.lastModified, deleted)) {
+                merged += conn
+            } else if (!shouldDrop(conn.id, conn.lastModified, deleted)) {
+                noteInferredDelete(conn.id, conn.lastModified)
             }
+            added += conn.id
+        }
+        if (remoteFirst) {
+            remote.forEach { processConnection(it, localMap) }
+            local.forEach { processConnection(it, remoteMap) }
+        } else {
+            local.forEach { processConnection(it, remoteMap) }
+            remote.forEach { processConnection(it, localMap) }
         }
 
         val hostPortMap = mutableMapOf<Triple<String, Int, String>, Int>()
@@ -650,8 +660,8 @@ object SyncHelper {
     }
 
     internal fun snapshotBusinessEqual(a: SyncSnapshot, b: SyncSnapshot): Boolean =
-        a.connections.map { it.normalizedForSync() }.associateBy { it.id } ==
-            b.connections.map { it.normalizedForSync() }.associateBy { it.id } &&
+        // 连接顺序即数据：按有序规范化列表比较，顺序不同要触发上传，不能转 Map 忽略顺序
+        a.connections.map { it.normalizedForSync() } == b.connections.map { it.normalizedForSync() } &&
             a.credentials.map { it.normalizedForSync() }.associateBy { it.id } ==
             b.credentials.map { it.normalizedForSync() }.associateBy { it.id } &&
             a.proxyNodes.associateBy { it.id } == b.proxyNodes.associateBy { it.id } &&
@@ -723,7 +733,8 @@ object SyncHelper {
         aiProvidersRaw: String = store.loadAiProvidersRaw(),
         aiGlobalSettingsRaw: String = store.loadAiGlobalSettingsRaw(),
         trustInteraction: SyncTrustInteraction? = null,
-    ): SyncOutcome = sync(store, store.loadRecoveryPassword(), false, connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction)
+        benchmarkVersion: Long? = null,
+    ): SyncOutcome = sync(store, store.loadRecoveryPassword(), false, connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction, benchmarkVersion)
 
     suspend fun syncWithRecoveryPassword(
         store: LocalStore,
@@ -735,7 +746,8 @@ object SyncHelper {
         aiProvidersRaw: String = store.loadAiProvidersRaw(),
         aiGlobalSettingsRaw: String = store.loadAiGlobalSettingsRaw(),
         trustInteraction: SyncTrustInteraction? = null,
-    ): SyncOutcome = sync(store, recoveryPassword, true, connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction)
+        benchmarkVersion: Long? = null,
+    ): SyncOutcome = sync(store, recoveryPassword, true, connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction, benchmarkVersion)
 
     private suspend fun sync(
         store: LocalStore,
@@ -748,6 +760,7 @@ object SyncHelper {
         aiProvidersRaw: String,
         aiGlobalSettingsRaw: String,
         trustInteraction: SyncTrustInteraction?,
+        benchmarkVersion: Long?,
     ): SyncOutcome = withContext(Dispatchers.IO) {
         if (!syncRunning.compareAndSet(false, true)) {
             return@withContext SyncOutcome("skip", connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, SyncInProgressException())
@@ -757,10 +770,12 @@ object SyncHelper {
             if (providers.isEmpty()) {
                 return@withContext SyncOutcome("skip", connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, IllegalStateException("未配置同步后端"))
             }
+            // 基准代次由读取列表的一方给出（调用前采样），这里的兜底采样只覆盖未传基准的调用方
+            val version = benchmarkVersion ?: store.dataVersion()
             if (store.loadSyncMode() == "all") {
-                syncAllProviders(store, providers, connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction, recoveryPassword, saveCandidatePassword)
+                syncAllProviders(store, providers, connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction, recoveryPassword, saveCandidatePassword, version)
             } else {
-                syncFromProvider(store, providers.first(), connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction, recoveryPassword, saveCandidatePassword)
+                syncFromProvider(store, providers.first(), connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw, trustInteraction, recoveryPassword, saveCandidatePassword, version)
             }
         } finally {
             syncRunning.set(false)
@@ -779,7 +794,12 @@ object SyncHelper {
         trustInteraction: SyncTrustInteraction?,
         recoveryPassword: String,
         saveCandidatePassword: Boolean,
+        version: Long,
     ): SyncOutcome {
+        val staleOutcome = SyncOutcome(
+            "skip", connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw,
+            stale = true,
+        )
         val targets = try {
             providers.map { provider ->
                 val (instance, maxBackups) = providerInstance(store, provider, trustInteraction)
@@ -816,13 +836,25 @@ object SyncHelper {
         val syncTime = System.currentTimeMillis()
         val lastSyncTime = store.loadLastSyncTimeMin(providers)
         val plan = planSync(local, remotes, lastSyncTime, syncTime)
+        // 同步期间本地数据又被改过：旧快照回写/上传会覆盖新改动，放弃并让上层补跑
+        if (store.dataVersion() != version) return staleOutcome
         val uploaded = mutableListOf<Triple<SyncProvider, String, Int>>()
         try {
             plan.uploadIndexes.forEach { index ->
                 val (_, instance, maxBackups) = targets[index]
                 uploaded += Triple(instance, uploadSnapshot(instance, plan.snapshot, recoveryPassword), maxBackups)
             }
-            check(store.saveSnapshot(plan.snapshot, syncTime)) { "本地同步快照保存失败" }
+            // 上传耗时期间本地可能又被改过：代次变了就回滚云端文件并放弃本轮
+            if (store.dataVersion() != version) {
+                uploaded.forEach { (instance, name, _) -> runCatching { instance.deleteBackup(name) } }
+                return staleOutcome
+            }
+            // 代次核对与提交同一临界区：期间保存过新改动就拒绝写回旧快照
+            if (!store.saveSnapshot(plan.snapshot, syncTime, expectVersion = version)) {
+                uploaded.forEach { (instance, name, _) -> runCatching { instance.deleteBackup(name) } }
+                if (store.dataVersion() != version) return staleOutcome
+                throw IllegalStateException("本地同步快照保存失败")
+            }
             store.saveLastSyncTimes(providers, syncTime)
             if (saveCandidatePassword) store.saveRecoveryPassword(recoveryPassword)
         } catch (failure: Throwable) {
@@ -847,7 +879,12 @@ object SyncHelper {
         trustInteraction: SyncTrustInteraction?,
         recoveryPassword: String,
         saveCandidatePassword: Boolean,
+        version: Long,
     ): SyncOutcome = withContext(Dispatchers.IO) {
+        val staleOutcome = SyncOutcome(
+            "skip", connections, credentials, quickCommandsRaw, proxyNodes, aiProvidersRaw, aiGlobalSettingsRaw,
+            stale = true,
+        )
         val lastSyncTime = store.loadLastSyncTime(provider)
         val (instance, maxBackups) = try {
             providerInstance(store, provider, trustInteraction)
@@ -880,10 +917,22 @@ object SyncHelper {
         )
         val syncTime = System.currentTimeMillis()
         val plan = planSync(local, listOf(remoteSnap), lastSyncTime, syncTime)
+        // 同步期间本地数据又被改过：旧快照回写/上传会覆盖新改动，放弃并让上层补跑
+        if (store.dataVersion() != version) return@withContext staleOutcome
         var uploadedName: String? = null
         try {
             if (plan.uploadIndexes.isNotEmpty()) uploadedName = uploadSnapshot(instance, plan.snapshot, recoveryPassword)
-            check(store.saveSnapshot(plan.snapshot, syncTime, provider)) { "本地同步快照保存失败" }
+            // 上传耗时期间本地可能又被改过：代次变了就回滚云端文件并放弃本轮
+            if (store.dataVersion() != version) {
+                uploadedName?.let { runCatching { instance.deleteBackup(it) } }
+                return@withContext staleOutcome
+            }
+            // 代次核对与提交同一临界区：期间保存过新改动就拒绝写回旧快照
+            if (!store.saveSnapshot(plan.snapshot, syncTime, provider, expectVersion = version)) {
+                uploadedName?.let { runCatching { instance.deleteBackup(it) } }
+                if (store.dataVersion() != version) return@withContext staleOutcome
+                throw IllegalStateException("本地同步快照保存失败")
+            }
             store.saveLastSyncTime(provider, syncTime)
             if (saveCandidatePassword) store.saveRecoveryPassword(recoveryPassword)
         } catch (failure: Throwable) {
