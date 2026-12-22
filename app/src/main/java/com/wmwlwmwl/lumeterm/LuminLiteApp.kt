@@ -46,7 +46,7 @@ fun LuminLiteApp(
     onAppLanguageChange: (String) -> Unit,
     onAppThemeChange: (String) -> Unit,
 ) {
-    var connections by remember { mutableStateOf(store.migrateLegacyGroupOrder(store.loadConnections())) }
+    var connections by remember { mutableStateOf(store.loadConnections()) }
     var credentials by remember { mutableStateOf(store.loadCredentials()) }
     var proxyNodes by remember { mutableStateOf(store.loadProxyNodes()) }
     var quickCommandsRaw by remember { mutableStateOf(store.loadQuickCommandsRaw()) }
@@ -119,6 +119,32 @@ fun LuminLiteApp(
         quickCommandsRaw = outcome.mergedQuickCommands
         aiProvidersRaw = outcome.aiProvidersRaw
         aiGlobalSettingsRaw = outcome.aiGlobalSettingsRaw
+    }
+    var legacyOrderPushPending by remember { mutableStateOf(false) }
+    /** 无法判定云端时，旧偏好只在本机生效，保留偏好下次启动重试。 */
+    fun applyLegacyGroupOrderLocally(legacy: List<String>) {
+        connections = applyLegacyGroupOrder(store.loadConnections().ifEmpty { connections }, legacy)
+        store.saveConnections(connections)
+    }
+    /**
+     * 先拉后推：启动同步完成后再判定旧分组顺序。
+     * 云端已采用更新的顺序 → 放弃旧偏好；否则应用旧偏好并标成最新，稍后推上去让双端收敛。
+     */
+    fun resolveLegacyGroupOrderAfterSync(legacy: List<String>, beforeIds: List<String>, outcome: SyncHelper.SyncOutcome?) {
+        if (legacy.isEmpty()) return
+        if (outcome == null || outcome.failure != null || outcome.needsManualTombstoneConfirm) {
+            applyLegacyGroupOrderLocally(legacy)
+            return
+        }
+        if (!sameRelativeOrder(beforeIds, outcome.mergedConnections.map { it.id })) {
+            store.clearLegacyGroupOrder()
+            return
+        }
+        val now = System.currentTimeMillis()
+        connections = applyLegacyGroupOrder(outcome.mergedConnections, legacy).map { it.copy(lastModified = now) }
+        store.saveConnections(connections)
+        store.clearLegacyGroupOrder()
+        legacyOrderPushPending = true
     }
     var pendingRemoteDirMissingError by remember { mutableStateOf<String?>(null) }
     var pendingRemoteDirRecreate by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -318,11 +344,17 @@ fun LuminLiteApp(
     }
     LaunchedEffect(Unit) {
         val autoOn = store.loadAutoSyncEnabled()
-        AppLog.i("SyncUI", "startupSync runStartupSync=$runStartupSync autoSync=$autoOn")
-        if (runStartupSync && autoOn) {
-            // 稍晚于首帧，避免和其它启动逻辑抢 syncBusy；失败必须弹窗
-            delay(800)
-            val outcome = try {
+        val legacyOrder = store.loadPendingLegacyGroupOrder()
+        AppLog.i("SyncUI", "startupSync runStartupSync=$runStartupSync autoSync=$autoOn legacyMigration=${legacyOrder.isNotEmpty()}")
+        if (!(runStartupSync && autoOn)) {
+            // 无法拉取判定：旧偏好只在本机生效，保留待下次启动重试
+            if (legacyOrder.isNotEmpty()) applyLegacyGroupOrderLocally(legacyOrder)
+            return@LaunchedEffect
+        }
+        // 稍晚于首帧，避免和其它启动逻辑抢 syncBusy；失败必须弹窗
+        delay(800)
+        val beforeIds = store.loadConnections().ifEmpty { connections }.map { it.id }
+        val outcome = try {
                 syncWithPasswordPrompt(
                     sync = {
                         SyncHelper.autoSync(
@@ -360,8 +392,8 @@ fun LuminLiteApp(
                 "startupSync done action=${outcome?.action} fail=${outcome?.failure?.message}",
             )
             outcome?.let(::applySyncOutcome)
+            resolveLegacyGroupOrderAfterSync(legacyOrder, beforeIds, outcome)
             reportAutomaticSyncFailure(outcome)
-        }
     }
     // 启动后静默检查新版本（类似桌面延迟）；有更新时弹窗，结果缓存给关于页直接展示
     var knownUpdateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
@@ -403,6 +435,13 @@ fun LuminLiteApp(
                 }
                 reportAutomaticSyncFailure(outcome)
             }
+        }
+    }
+    // 迁移顺序已在启动同步判定后 bump，补推一次让云端与其它端跟随
+    LaunchedEffect(legacyOrderPushPending) {
+        if (legacyOrderPushPending) {
+            legacyOrderPushPending = false
+            triggerAutoSync()
         }
     }
     var screen by remember { mutableStateOf<AppScreen>(AppScreen.Home) }
@@ -501,6 +540,8 @@ fun LuminLiteApp(
         val before = groupOrderBeforeDrag
         groupOrderBeforeDrag = null
         if (before == null || before == currentGroupOrder()) return
+        // 用户主动重排优先于待判定的旧偏好
+        store.clearLegacyGroupOrder()
         // 重排即数据：bump lastModified 后写盘，让同步把新顺序带到其它端
         val now = System.currentTimeMillis()
         connections = connections.map { it.copy(lastModified = now) }
@@ -514,6 +555,8 @@ fun LuminLiteApp(
         val before = serverOrderBeforeDrag ?: return
         serverOrderBeforeDrag = null
         if (before == connections.map { it.id }) return
+        // 用户主动重排优先于待判定的旧偏好
+        store.clearLegacyGroupOrder()
         // 组内重排同样 bump lastModified 写盘，让同步把新顺序带到其它端
         val now = System.currentTimeMillis()
         connections = connections.map { it.copy(lastModified = now) }

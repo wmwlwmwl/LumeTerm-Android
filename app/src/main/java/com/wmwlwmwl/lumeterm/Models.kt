@@ -535,6 +535,13 @@ fun moveConnectionAdjacent(connections: List<Connection>, serverId: String, targ
     return list
 }
 
+/** 仅比较两侧共同 ID 的相对顺序是否一致，用于判断同步是否采用了远端顺序。 */
+fun sameRelativeOrder(before: List<String>, after: List<String>): Boolean {
+    val afterSet = after.toSet()
+    val beforeSet = before.toSet()
+    return before.filter { it in afterSet } == after.filter { it in beforeSet }
+}
+
 fun applyCredentials(connections: List<Connection>, root: JSONObject): List<Connection> {
     val credentials = syncSnapshotFromJson(root).credentials.associateBy { it.id }
     return connections.map { conn ->

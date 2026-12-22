@@ -745,6 +745,17 @@ class SyncLogicTest {
     }
 
     @Test
+    fun sameRelativeOrderComparesOnlyCommonIds() {
+        // 共同 ID 相对顺序一致 → 视为本地顺序胜出（单侧新增项不影响判定）
+        assertTrue(sameRelativeOrder(listOf("a", "b"), listOf("a", "b", "x")))
+        // 远端把共同项换位 → 采用远端顺序
+        assertTrue(!sameRelativeOrder(listOf("a", "b"), listOf("b", "a")))
+        // 空集合不构成「远端更新」
+        assertTrue(sameRelativeOrder(emptyList(), listOf("x")))
+        assertTrue(sameRelativeOrder(listOf("a"), emptyList()))
+    }
+
+    @Test
     fun mergeConnectionsOrderFollowsNewerSide() {
         fun conn(id: String, lm: Long) = Connection(id, id, "$id.example", username = "root", lastModified = lm)
         val local = listOf(conn("1", 100), conn("2", 100), conn("3", 100))
