@@ -30,6 +30,7 @@ class SshBackgroundService : Service() {
             ACTION_RELEASE -> {
                 if (sessionId != null) {
                     getSystemService(NotificationManager::class.java).cancel(notificationId(sessionId))
+                    // 恢复会话时 shell 已被 take 走、不在 map 里；必须 rebalance 才能停前台服务
                     rebalanceForeground()
                 }
                 return START_NOT_STICKY

@@ -151,7 +151,6 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     var showShortcutBar by remember { mutableStateOf(true) }
     // 粘滞 CTRL：亮起时下一个字符转控制符，发完自动灭（对齐 Termux）
     var ctrlMode by remember { mutableStateOf(false) }
-    var keyboardOpenedByTerminal by remember { mutableStateOf(false) }
     var pendingColumns by remember { mutableStateOf(0) }
     var pendingRows by remember { mutableStateOf(0) }
     var lastLoggedLocalCols by remember { mutableStateOf(0) }
@@ -246,7 +245,6 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             transformationMethod = PasswordTransformationMethod.getInstance()
             setSingleLine(true)
-            post { transformationMethod = PasswordTransformationMethod.getInstance() }
         }
         val showPasswordOption = CheckBox(context).apply {
             text = context.getString(R.string.show_password)
@@ -389,7 +387,6 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             if (System.currentTimeMillis() >= ignoreTerminalTapUntil) {
                 showShortcutBar = !showShortcutBar
             }
-            keyboardOpenedByTerminal = true
             focusRequester.requestFocus()
             keyboard?.show()
         }
@@ -583,11 +580,8 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                 (stateRef.terminal ?: terminal)?.append(bytes)
             }
             backgroundEntry.shell.setOnOutput { bytes, _ ->
-                val view = stateRef.terminal ?: terminal
-                view?.post {
-                    addOutput(bytes)
-                    view.append(bytes)
-                }
+                addOutput(bytes)
+                (stateRef.terminal ?: terminal)?.append(bytes)
             }
             shell = backgroundEntry.shell
             stateRef.shell = backgroundEntry.shell
@@ -603,15 +597,12 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             store = store,
             conn = sshConn,
             onOutput = { bytes, _ ->
-                // history 可在 reader 线程写（已同步）；UI 必须 post
+                // history 可在 reader 线程写（已同步）；View 内部合批并 post 到主线程
                 addOutput(bytes)
                 val view = stateRef.terminal ?: terminal
                 if (view != null) {
-                    view.post {
-                        view.append(bytes)
-                        // 已实时写过的 view 不再 history flush
-                        view.setTag(R.id.lumin_term_live_output, true)
-                    }
+                    view.append(bytes)
+                    view.post { view.setTag(R.id.lumin_term_live_output, true) }
                 }
             },
             // 从一开始就用 applicationContext，避免会话在前台异常路径也钉住 Activity
