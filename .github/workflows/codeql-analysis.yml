@@ -31,11 +31,17 @@ jobs:
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
+        env:
+          # 显式关闭 overlay：autobuild 下 overlay 会回退全量建库并告警
+          CODEQL_OVERLAY_DATABASE_MODE: none
         with:
           languages: ${{ matrix.language }}
-          # 无构建模式：Java/Kotlin 走 buildless 建库，overlay 分析要求 build-mode 为 none；
-          # autobuild/manual/未设置都会回退全量构建并告警
-          build-mode: none
+          # build-mode: none 只抽 Java，会跳过全部 Kotlin(.kt) 源码；
+          # 必须实际构建才能覆盖 Kotlin
+          build-mode: autobuild
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v4
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4

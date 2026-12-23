@@ -542,7 +542,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             }
             terminal = null
             stateRef.terminal = null
-            liveTerminal.set(null)
+            synchronized(outputHistory) { liveTerminal.set(null) }
             // 连接中 shell 状态可能还是 null，但 stateRef.shell 已指向 nextShell
             val currentShell = shell ?: stateRef.shell
             if (!detachedToBackground && !closingPage && currentShell != null && currentShell.isConnected) {
@@ -582,6 +582,8 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             SshBackgroundService.release(context, backgroundEntry.sessionId)
             outputHistory.clear()
             synchronized(outputHistory) {
+                // 历史整体换成后台 transcript，必须重新补放
+                liveTerminal.set(null)
                 backgroundEntry.transcript.forEach { outputHistory.add(it) }
                 trimOutputHistoryLocked()
             }
@@ -698,13 +700,15 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         val view = terminal ?: return@LaunchedEffect
         stateRef.terminal = view
         if (!shellReady) return@LaunchedEffect
-        // 同一把锁内：先补放完整历史前缀，再置位实时目标，之后到达的块只走 liveTerminal 一次
-        val chunkCount = synchronized(outputHistory) {
-            outputHistory.forEach { view.append(it) }
-            outputHistory.size
+        // 同一把锁内：liveTerminal 已指向该 view 说明它已补放过历史（重连复用同一 view），
+        // 否则先补放完整历史前缀再置位，之后到达的块只走 liveTerminal 一次
+        synchronized(outputHistory) {
+            if (liveTerminal.get() !== view) {
+                outputHistory.forEach { view.append(it) }
+                liveTerminal.set(view)
+                AppLog.i("Term", "flush history chunks=${outputHistory.size}")
+            }
         }
-        liveTerminal.set(view)
-        AppLog.i("Term", "flush history chunks=$chunkCount")
     }
 
     // 连上后同步一次真实尺寸：pty 建连时开的是保守的 80x24，不纠正的话全屏程序按 24 行排版
