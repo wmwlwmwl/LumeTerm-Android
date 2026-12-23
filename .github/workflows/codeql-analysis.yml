@@ -33,9 +33,9 @@ jobs:
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
-
-      - name: Autobuild
-        uses: github/codeql-action/autobuild@v4
+          # 无构建模式：Java/Kotlin 走 buildless 建库，overlay 分析要求 build-mode 为 none；
+          # autobuild/manual/未设置都会回退全量构建并告警
+          build-mode: none
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
