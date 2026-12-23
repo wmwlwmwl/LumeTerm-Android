@@ -619,7 +619,6 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             confirmHostKey = { confirmHostKey(it) },
         )
         stateRef.shell = nextShell
-        var keepConnectPage = false
         try {
             // 握手阶段用 NonCancellable 保护：重组取消协程时不要把已连上的会话当失败关掉
             withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
@@ -675,11 +674,9 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                             rawErrorText.contains("认证失败")
                         )
                     if (isAuthFailure) {
-                        keepConnectPage = true
                         connectDetails.add(context.getString(R.string.auth_failed_retry_password))
                         showAuthFailedPrompt()
                     } else {
-                        keepConnectPage = true
                         connectDetails.add(
                             context.getString(
                                 R.string.connection_failed_detail,
@@ -691,7 +688,9 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                 }
             }
         } finally {
-            if (!keepConnectPage) connecting = false
+            // 弹窗关闭不保证走按钮/取消回调（dispose、程序 dismiss），这里统一复位，
+            // 否则 connecting 停在 true 会留下全屏连接遮罩并把工具栏藏掉
+            connecting = false
             AppLog.i("Term", "connect effect done ready=$shellReady connecting=$connecting")
         }
     }

@@ -92,7 +92,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
@@ -111,6 +116,9 @@ android {
     packaging {
         // jsch 与 bcprov 都带 multi-release OSGI manifest（versions/9、versions/15），通配排除冲突
         resources.excludes += "META-INF/versions/*/OSGI-INF/MANIFEST.MF"
+        // bcprov 的 PQC 测试向量与 x509 诊断文案（~1.3MB）；JSch 的 bc.* 桥接只用 crypto.signers/digests/crypto
+        resources.excludes += "org/bouncycastle/pqc/crypto/picnic/**"
+        resources.excludes += "org/bouncycastle/x509/*Messages*.properties"
     }
 
     buildFeatures {
