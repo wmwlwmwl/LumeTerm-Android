@@ -57,7 +57,7 @@ Local data is unaffected.</string>
     <string name="sync_scope_description">Syncs servers, credentials, quick commands, proxy nodes, and pass-through desktop AI configuration data.</string>
     <string name="sync_scope_excludes">Images, binary files, and file manager settings are not synced. Android and desktop ship on separate schedules; check companion versions only when the sync format changes.</string>
     <string name="license_title">License</string>
-    <string name="license_summary">Non-commercial use and forking allowed. No commercial use. Redistribution must be source-available—not encrypted/obfuscated-only. Applies to original code here; third-party libraries keep their licenses. See LICENSE (not legal advice).</string>
+    <string name="license_summary">LumeTerm Android Source License 1.2: internal use and internal modification are unrestricted. No external commercial use (sale, paid hosting/SaaS, client delivery, ad monetization, release as a competing product, etc. need written permission). Non-commercial public releases must be source-available. Applies to original code here; third-party libraries keep their licenses. See LICENSE (not legal advice).</string>
     <string name="update_section">Updates</string>
     <string name="update_section_hint">Check GitHub Releases for a newer Android build (ships separately from desktop).</string>
     <string name="check_update">Check for updates</string>

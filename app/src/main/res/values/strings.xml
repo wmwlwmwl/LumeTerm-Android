@@ -58,7 +58,7 @@
     <string name="sync_scope_description">同步服务器、凭据、快捷命令、代理节点，以及桌面端 AI 配置的透传数据。</string>
     <string name="sync_scope_excludes">不同步图片、二进制文件和文件管理器设置。Android 与桌面分开发版；仅同步格式变更时需关注配套版本。</string>
     <string name="license_title">许可</string>
-    <string name="license_summary">非商业可使用与二开；禁止商用；对外发布须源码可得，不得仅加密/混淆发布。仅约束本仓原创代码，第三方库仍从其原许可证。详见仓库 LICENSE（非正式法律意见）。</string>
+    <string name="license_summary">LumeTerm Android 源码许可 1.2：内部使用与内部改造不限；对外不得商用（出售、付费托管/SaaS、交付客户、广告营利、作为独立竞品发布等均需书面授权）；非商业对外发布须源码可得。仅约束本仓原创代码，第三方库仍从其原许可证。详见仓库 LICENSE（非正式法律意见）。</string>
     <string name="update_section">版本更新</string>
     <string name="update_section_hint">从 GitHub Releases 检查 Android 端是否有新版本（与桌面端分开发版）。</string>
     <string name="check_update">检查更新</string>
