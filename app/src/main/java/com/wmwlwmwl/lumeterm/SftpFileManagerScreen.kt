@@ -1,0 +1,1250 @@
+@file:OptIn(ExperimentalFoundationApi::class)
+
+package com.wmwlwmwl.lumeterm
+
+import android.Manifest
+import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal enum class Pane { Local, Remote }
+
+private data class RenameTarget(val pane: Pane, val id: String, val oldName: String)
+
+private data class DeleteTarget(val pane: Pane, val id: String, val name: String)
+
+private data class OverwritePrompt(val name: String, val count: Int, val proceed: () -> Unit)
+
+private class TransferProgress {
+    val done = AtomicLong(0)
+    val total = AtomicLong(0)
+    val cancelled = AtomicBoolean(false)
+}
+
+@Composable
+fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var message by remember { mutableStateOf("") }
+    LaunchedEffect(message) {
+        if (message.isNotBlank()) {
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            message = ""
+        }
+    }
+    val activeDialogs = remember { mutableListOf<AlertDialog>() }
+    fun trackDialog(dialog: AlertDialog): AlertDialog {
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
+        return dialog
+    }
+    var sessionConn by remember(conn.id) {
+        mutableStateOf(if (conn.authMethod != "privateKey" && conn.password.isBlank()) null else conn)
+    }
+    var showPasswordDialog by remember(conn.id) { mutableStateOf(sessionConn == null) }
+    val remote = remember(sessionConn) {
+        sessionConn?.let { c ->
+            SftpRemote(
+                store = store,
+                conn = c,
+                confirmHostKey = { info ->
+                    confirmHostKeyDialog(
+                        context = context,
+                        info = info,
+                        trackDialog = ::trackDialog,
+                        onDialogDismissed = { activeDialogs.remove(it) },
+                    )
+                },
+                resolveText = { id, args -> context.getString(id, *args) },
+            )
+        }
+    }
+    val transferRef = remember { AtomicReference<TransferProgress?>(null) }
+    var activeTransfer by remember { mutableStateOf<TransferProgress?>(null) }
+    var transferName by remember { mutableStateOf("") }
+    var transferUploading by remember { mutableStateOf(true) }
+    var transferTick by remember { mutableStateOf(0L) }
+
+    DisposableEffect(remote) {
+        onDispose {
+            transferRef.get()?.cancelled?.set(true)
+            activeDialogs.toList().forEach { runCatching { it.dismiss() } }
+            activeDialogs.clear()
+            remote?.close()
+        }
+    }
+
+    var connecting by remember(conn.id) { mutableStateOf(false) }
+    var connected by remember(conn.id) { mutableStateOf(false) }
+    var connectError by remember(conn.id) { mutableStateOf<String?>(null) }
+    var retryNonce by remember(conn.id) { mutableStateOf(0) }
+
+    var remotePath by remember(conn.id) { mutableStateOf("") }
+    var remoteEntries by remember(conn.id) { mutableStateOf<List<RemoteEntry>>(emptyList()) }
+    var remoteLoading by remember(conn.id) { mutableStateOf(false) }
+    var remoteError by remember(conn.id) { mutableStateOf<String?>(null) }
+    var selectedRemoteNames by remember(conn.id) { mutableStateOf<Set<String>>(emptySet()) }
+
+    var hasLocalPermission by remember { mutableStateOf(hasLocalStoragePermission(context)) }
+    var localRoot by remember { mutableStateOf<File?>(null) }
+    var localPath by remember { mutableStateOf("") }
+    var localEntries by remember { mutableStateOf<List<LocalEntry>>(emptyList()) }
+    var localLoading by remember { mutableStateOf(false) }
+    var localError by remember { mutableStateOf<String?>(null) }
+    var selectedLocalPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    var renameTarget by remember { mutableStateOf<RenameTarget?>(null) }
+    var deleteTargets by remember { mutableStateOf<List<DeleteTarget>?>(null) }
+    var newFolderPane by remember { mutableStateOf<Pane?>(null) }
+    var pendingOverwrite by remember { mutableStateOf<OverwritePrompt?>(null) }
+    var showLeaveConfirm by remember { mutableStateOf(false) }
+    var leaving by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<EditTarget?>(null) }
+
+    fun leave() {
+        if (leaving) return
+        leaving = true
+        onBack()
+    }
+
+    suspend fun loadRemote(path: String) {
+        val r = remote ?: return
+        remoteLoading = true
+        remoteError = null
+        try {
+            val entries = r.list(path)
+            remoteEntries = entries
+            remotePath = path
+            selectedRemoteNames = emptySet()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            remoteError = context.userErrorText(e)
+        } finally {
+            remoteLoading = false
+        }
+    }
+
+    suspend fun loadLocal(path: String) {
+        localLoading = true
+        localError = null
+        try {
+            localEntries = withContext(Dispatchers.IO) { LocalFileTree.list(File(path)) }
+            localPath = path
+            selectedLocalPaths = emptySet()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            localError = context.userErrorText(e)
+        } finally {
+            localLoading = false
+        }
+    }
+
+    fun initLocalRoot() {
+        val root = Environment.getExternalStorageDirectory()
+        localRoot = root
+        localPath = root.absolutePath
+        scope.launch { loadLocal(root.absolutePath) }
+    }
+
+    fun onLocalPermissionResult() {
+        hasLocalPermission = hasLocalStoragePermission(context)
+        if (!hasLocalPermission) return
+        if (localRoot == null) initLocalRoot() else scope.launch { loadLocal(localPath) }
+    }
+
+    val storageSettingsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        onLocalPermissionResult()
+    }
+    val storagePermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        onLocalPermissionResult()
+    }
+
+    fun requestLocalPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}"),
+            )
+            runCatching { storageSettingsLauncher.launch(intent) }.onFailure {
+                runCatching { storageSettingsLauncher.launch(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+            }
+        } else {
+            storagePermissionLauncher.launch(
+                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE),
+            )
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (hasLocalPermission) initLocalRoot()
+    }
+
+    LaunchedEffect(remote, retryNonce) {
+        val r = remote ?: return@LaunchedEffect
+        connecting = true
+        connected = false
+        connectError = null
+        try {
+            val home = r.connect()
+            connected = true
+            loadRemote(home)
+        } catch (e: HostKeyRejectedException) {
+            leave()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            connectError = context.userErrorText(e)
+        } finally {
+            connecting = false
+        }
+    }
+
+    LaunchedEffect(activeTransfer) {
+        while (isActive) {
+            val progress = activeTransfer ?: break
+            transferTick = progress.done.get()
+            delay(100)
+        }
+    }
+
+    fun refreshAll() {
+        if (!connected || activeTransfer != null) return
+        scope.launch {
+            loadRemote(remotePath)
+            if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localPath)
+        }
+    }
+
+    fun openRemoteDir(entry: RemoteEntry) {
+        if (activeTransfer != null) return
+        scope.launch { loadRemote(joinRemotePath(remotePath, entry.name)) }
+    }
+
+    fun remoteUp() {
+        if (remotePath.isEmpty() || remotePath == "/" || activeTransfer != null) return
+        scope.launch { loadRemote(parentRemotePath(remotePath)) }
+    }
+
+    fun openLocalDir(entry: LocalEntry) {
+        if (activeTransfer != null) return
+        scope.launch { loadLocal(entry.path) }
+    }
+
+    fun localUp() {
+        if (activeTransfer != null) return
+        val root = localRoot ?: return
+        val parent = File(localPath).parentFile ?: return
+        if (!isWithinRoot(parent.absolutePath, root.absolutePath)) return
+        scope.launch { loadLocal(parent.absolutePath) }
+    }
+
+    fun startTransfer(name: String, uploading: Boolean, block: suspend (TransferProgress) -> Unit) {
+        if (activeTransfer != null) {
+            AppLog.w("SFTP", "startTransfer ignored: another transfer active")
+            return
+        }
+        AppLog.i("SFTP", "startTransfer name=$name uploading=$uploading remotePath=$remotePath localPath=$localPath")
+        val progress = TransferProgress()
+        transferRef.set(progress)
+        activeTransfer = progress
+        transferName = name
+        transferUploading = uploading
+        scope.launch {
+            try {
+                block(progress)
+                AppLog.i("SFTP", "transfer done name=$name bytes=${progress.done.get()}")
+                message = context.getString(R.string.sftp_transfer_done, name)
+            } catch (e: CancellationException) {
+                if (progress.cancelled.get()) message = context.getString(R.string.sftp_transfer_cancelled)
+                else throw e
+            } catch (e: Exception) {
+                AppLog.e("SFTP", "transfer failed name=$name", e)
+                message = context.getString(R.string.sftp_transfer_failed, context.userErrorText(e))
+            } finally {
+                transferRef.set(null)
+                activeTransfer = null
+                runCatching { if (connected) loadRemote(remotePath) }
+                runCatching { if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localPath) }
+            }
+        }
+    }
+
+    suspend fun uploadLocalDir(
+        r: SftpRemote,
+        dir: File,
+        remoteDir: String,
+        progress: TransferProgress,
+    ) {
+        r.mkdirs(remoteDir)
+        val children = withContext(Dispatchers.IO) { LocalFileTree.list(dir) }
+        for (child in children) {
+            if (progress.cancelled.get()) throw CancellationException("cancelled")
+            // 不跟随符号链接，避免目录链接成环时无限递归
+            if (child.isLink) continue
+            val target = joinRemotePath(remoteDir, sanitizeRemoteChildName(child.name))
+            if (child.isDir) {
+                uploadLocalDir(r, File(child.path), target, progress)
+            } else {
+                val base = progress.done.get()
+                r.uploadFile(
+                    remotePath = target,
+                    size = child.size,
+                    openInput = { LocalFileTree.openInput(File(child.path)) },
+                    cancelled = { progress.cancelled.get() },
+                    onProgress = { progress.done.set(base + it) },
+                )
+            }
+        }
+    }
+
+    suspend fun downloadFileToLocal(
+        r: SftpRemote,
+        remoteFull: String,
+        dir: File,
+        name: String,
+        progress: TransferProgress,
+    ) {
+        val target = File(dir, name)
+        val temp = withContext(Dispatchers.IO) { LocalFileTree.createTempOutput(dir, name) }
+        val base = progress.done.get()
+        try {
+            r.downloadFile(
+                remotePath = remoteFull,
+                openOutput = { FileOutputStream(temp, false) },
+                cancelled = { progress.cancelled.get() },
+                onProgress = { progress.done.set(base + it) },
+            )
+            withContext(Dispatchers.IO) { LocalFileTree.commitTemp(temp, target) }
+        } catch (e: Exception) {
+            // 取消或失败都删掉临时文件，避免留下半截文件
+            withContext(NonCancellable + Dispatchers.IO) { temp.delete() }
+            throw e
+        }
+    }
+
+    suspend fun downloadRemoteDir(
+        r: SftpRemote,
+        remoteDir: String,
+        localDir: File,
+        progress: TransferProgress,
+    ) {
+        val children = r.list(remoteDir)
+        for (child in children) {
+            if (progress.cancelled.get()) throw CancellationException("cancelled")
+            if (child.isLink) continue
+            val childRemote = joinRemotePath(remoteDir, child.name)
+            if (child.isDir) {
+                val dir = withContext(Dispatchers.IO) { LocalFileTree.ensureDir(localDir, child.name) }
+                downloadRemoteDir(r, childRemote, dir, progress)
+            } else {
+                downloadFileToLocal(r, childRemote, localDir, child.name, progress)
+            }
+        }
+    }
+
+    fun uploadSelected() {
+        val r = remote ?: return
+        if (!hasLocalPermission) {
+            message = context.getString(R.string.sftp_storage_permission_first)
+            return
+        }
+        if (activeTransfer != null) return
+        if (!connected) {
+            message = context.getString(R.string.sftp_not_connected)
+            return
+        }
+        val entries = localEntries.filter { it.path in selectedLocalPaths }
+        if (entries.isEmpty()) {
+            message = context.getString(R.string.sftp_select_local_first)
+            return
+        }
+        AppLog.i("SFTP", "uploadSelected count=${entries.size} remotePath=$remotePath")
+        val targets = entries.map { it to joinRemotePath(remotePath, sanitizeRemoteChildName(it.name)) }
+        val label = entries.joinToString(", ") { it.name }.take(40)
+        val proceed = {
+            startTransfer(label, uploading = true) { progress ->
+                progress.total.set(if (entries.any { it.isDir }) 0L else entries.sumOf { it.size })
+                for ((entry, targetPath) in targets) {
+                    if (progress.cancelled.get()) throw CancellationException("cancelled")
+                    val source = File(entry.path)
+                    if (entry.isDir) {
+                        uploadLocalDir(r, source, targetPath, progress)
+                    } else {
+                        val base = progress.done.get()
+                        r.uploadFile(
+                            remotePath = targetPath,
+                            size = entry.size,
+                            openInput = { LocalFileTree.openInput(source) },
+                            cancelled = { progress.cancelled.get() },
+                            onProgress = { progress.done.set(base + it) },
+                        )
+                    }
+                }
+            }
+        }
+        scope.launch {
+            val existing = targets.filter { (_, path) -> runCatching { r.exists(path) }.getOrDefault(false) }
+            if (existing.isNotEmpty()) pendingOverwrite = OverwritePrompt(existing.first().first.name, existing.size, proceed) else proceed()
+        }
+    }
+
+    fun downloadSelected() {
+        val r = remote ?: return
+        if (!hasLocalPermission || localPath.isBlank()) {
+            message = context.getString(R.string.sftp_storage_permission_first)
+            return
+        }
+        if (activeTransfer != null) return
+        if (!connected) {
+            message = context.getString(R.string.sftp_not_connected)
+            return
+        }
+        val entries = remoteEntries.filter { it.name in selectedRemoteNames }
+        if (entries.isEmpty()) {
+            message = context.getString(R.string.sftp_select_remote_first)
+            return
+        }
+        AppLog.i("SFTP", "downloadSelected count=${entries.size} localPath=$localPath remotePath=$remotePath")
+        val targetDir = File(localPath)
+        val label = entries.joinToString(", ") { it.name }.take(40)
+        val proceed = {
+            startTransfer(label, uploading = false) { progress ->
+                progress.total.set(if (entries.any { it.isDir }) 0L else entries.sumOf { it.size })
+                for (entry in entries) {
+                    if (progress.cancelled.get()) throw CancellationException("cancelled")
+                    val remoteFull = joinRemotePath(remotePath, entry.name)
+                    if (entry.isDir) {
+                        val dir = withContext(Dispatchers.IO) { LocalFileTree.ensureDir(targetDir, entry.name) }
+                        downloadRemoteDir(r, remoteFull, dir, progress)
+                    } else {
+                        downloadFileToLocal(r, remoteFull, targetDir, entry.name, progress)
+                    }
+                }
+            }
+        }
+        scope.launch {
+            val existing = withContext(Dispatchers.IO) {
+                entries.filter { runCatching { LocalFileTree.findChild(targetDir, it.name) != null }.getOrDefault(false) }
+            }
+            if (existing.isNotEmpty()) pendingOverwrite = OverwritePrompt(existing.first().name, existing.size, proceed) else proceed()
+        }
+    }
+
+    fun cancelTransfer() {
+        transferRef.get()?.cancelled?.set(true)
+    }
+
+    fun deleteSelected() {
+        val targets = buildList {
+            localEntries.filter { it.path in selectedLocalPaths }.forEach {
+                add(DeleteTarget(Pane.Local, it.path, it.name))
+            }
+            remoteEntries.filter { it.name in selectedRemoteNames }.forEach {
+                add(DeleteTarget(Pane.Remote, joinRemotePath(remotePath, it.name), it.name))
+            }
+        }
+        if (targets.isNotEmpty()) deleteTargets = targets
+    }
+
+    fun performDelete(targets: List<DeleteTarget>) {
+        scope.launch {
+            var deleted = 0
+            var failed = 0
+            var firstError: String? = null
+            for (target in targets) {
+                try {
+                    when (target.pane) {
+                        Pane.Local -> withContext(Dispatchers.IO) { LocalFileTree.delete(File(target.id)) }
+                        Pane.Remote -> (remote ?: throw IllegalStateException(context.getString(R.string.sftp_not_connected))).delete(target.id)
+                    }
+                    deleted++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failed++
+                    if (firstError == null) firstError = context.userErrorText(e)
+                }
+            }
+            message = when {
+                failed == 0 -> context.getString(R.string.sftp_deleted_count, deleted)
+                deleted == 0 -> context.getString(R.string.sftp_operation_failed, firstError.orEmpty())
+                else -> context.getString(R.string.sftp_delete_partial, deleted, failed, firstError.orEmpty())
+            }
+            selectedLocalPaths = emptySet()
+            selectedRemoteNames = emptySet()
+            runCatching { if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localPath) }
+            runCatching { if (connected) loadRemote(remotePath) }
+        }
+    }
+
+    fun renameSelected() {
+        val local = localEntries.filter { it.path in selectedLocalPaths }
+        val remoteSel = remoteEntries.filter { it.name in selectedRemoteNames }
+        if (local.size + remoteSel.size != 1) return
+        if (local.size == 1) {
+            val entry = local.first()
+            renameTarget = RenameTarget(Pane.Local, entry.path, entry.name)
+        } else {
+            val entry = remoteSel.first()
+            renameTarget = RenameTarget(Pane.Remote, joinRemotePath(remotePath, entry.name), entry.name)
+        }
+    }
+
+    fun selectAll() {
+        if (selectedLocalPaths.isNotEmpty()) {
+            selectedLocalPaths = localEntries.map { it.path }.toSet()
+        } else if (selectedRemoteNames.isNotEmpty()) {
+            selectedRemoteNames = remoteEntries.map { it.name }.toSet()
+        }
+    }
+
+    fun clearSelection() {
+        selectedLocalPaths = emptySet()
+        selectedRemoteNames = emptySet()
+    }
+
+    fun renameEntry(target: RenameTarget, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) {
+            message = context.getString(R.string.sftp_name_empty)
+            return
+        }
+        if (trimmed == target.oldName) return
+        scope.launch {
+            try {
+                when (target.pane) {
+                    Pane.Local -> withContext(Dispatchers.IO) { LocalFileTree.rename(File(target.id), trimmed) }
+                    Pane.Remote -> (remote ?: throw IllegalStateException(context.getString(R.string.sftp_not_connected)))
+                        .rename(target.id, joinRemotePath(parentRemotePath(target.id), sanitizeRemoteChildName(trimmed)))
+                }
+            } catch (e: Exception) {
+                message = context.getString(R.string.sftp_operation_failed, context.userErrorText(e))
+            }
+            when (target.pane) {
+                Pane.Local -> if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localPath)
+                Pane.Remote -> if (connected) loadRemote(remotePath)
+            }
+        }
+    }
+
+    fun createFolder(pane: Pane, name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            message = context.getString(R.string.sftp_name_empty)
+            return
+        }
+        scope.launch {
+            try {
+                when (pane) {
+                    Pane.Local -> {
+                        if (!hasLocalPermission || localPath.isBlank()) {
+                            message = context.getString(R.string.sftp_storage_permission_first)
+                            return@launch
+                        }
+                        withContext(Dispatchers.IO) { LocalFileTree.mkdir(File(localPath), trimmed) }
+                        loadLocal(localPath)
+                    }
+                    Pane.Remote -> {
+                        val r = remote ?: return@launch
+                        r.mkdir(joinRemotePath(remotePath, sanitizeRemoteChildName(trimmed)))
+                        if (connected) loadRemote(remotePath)
+                    }
+                }
+            } catch (e: Exception) {
+                message = context.getString(R.string.sftp_operation_failed, context.userErrorText(e))
+            }
+        }
+    }
+
+    fun requestBack() {
+        if (activeTransfer != null) showLeaveConfirm = true else leave()
+    }
+
+    BackHandler { requestBack() }
+
+    val localPathLabel = localRoot?.let { root -> relativeToRoot(localPath, root.absolutePath) }.orEmpty()
+    val selectedLocalEntries = localEntries.filter { it.path in selectedLocalPaths }
+    val selectedRemoteEntries = remoteEntries.filter { it.name in selectedRemoteNames }
+    val selectionCount = selectedLocalEntries.size + selectedRemoteEntries.size
+    val singleLocalFile = selectedLocalEntries.singleOrNull()?.takeIf { !it.isDir }
+    val singleRemoteFile = selectedRemoteEntries.singleOrNull()?.takeIf { !it.isDir }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(LuminColors.SurfaceBase)
+            // 从终端进入时终端页仍保留在底层：整页拦截触摸，避免空白处点击/长按穿透到终端
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitPointerEvent()
+                    }
+                }
+            }
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        LuminPageHeader(
+            title = stringResource(R.string.sftp_file_manager),
+            subtitle = conn.name.ifBlank { "${conn.username}@${conn.host}" },
+            onBack = { requestBack() },
+            actions = {
+                LuminSecondaryButton(onClick = { refreshAll() }, enabled = connected && activeTransfer == null) {
+                    Text(stringResource(R.string.sftp_refresh))
+                }
+            },
+        )
+
+        if (connecting || sessionConn == null) {
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth(0.6f))
+                    Text(stringResource(R.string.sftp_connecting), color = LuminColors.TextMuted)
+                }
+            }
+        } else if (connectError != null) {
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                LuminEmptyState(
+                    title = stringResource(R.string.connection_failed),
+                    description = connectError,
+                    actionLabel = stringResource(R.string.sftp_retry),
+                    onAction = { retryNonce++ },
+                )
+            }
+        } else {
+            Row(
+                Modifier.fillMaxWidth().weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    PaneHeader(
+                        title = stringResource(R.string.sftp_local),
+                        path = if (hasLocalPermission) localPathLabel else "",
+                        canGoUp = hasLocalPermission && localRoot != null && localPath.isNotBlank() &&
+                            localPath != localRoot?.absolutePath && activeTransfer == null,
+                        canCreate = hasLocalPermission && localRoot != null && activeTransfer == null,
+                        onUp = { localUp() },
+                        onCreate = { newFolderPane = Pane.Local },
+                    )
+                    if (!hasLocalPermission) {
+                        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                            LuminEmptyState(
+                                title = stringResource(R.string.sftp_storage_permission_title),
+                                description = stringResource(R.string.sftp_storage_permission_hint),
+                                actionLabel = stringResource(R.string.sftp_grant_permission),
+                                onAction = { requestLocalPermission() },
+                            )
+                        }
+                    } else if (localRoot == null) {
+                        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                            Text(stringResource(R.string.sftp_loading), color = LuminColors.TextMuted)
+                        }
+                    } else {
+                        PaneContent(
+                            loading = localLoading,
+                            error = localError,
+                            empty = localEntries.isEmpty(),
+                            modifier = Modifier.fillMaxWidth().weight(1f),
+                        ) {
+                            LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                items(localEntries, key = { it.path }) { entry ->
+                                    EntryRow(
+                                        name = entry.name,
+                                        isDir = entry.isDir,
+                                        detail = entryDetail(entry.isDir, entry.size, entry.modifiedAt),
+                                        selected = entry.path in selectedLocalPaths,
+                                        enabled = activeTransfer == null,
+                                        onClick = {
+                                            when {
+                                                selectedLocalPaths.isNotEmpty() -> {
+                                                    selectedLocalPaths = toggleSelection(selectedLocalPaths, entry.path)
+                                                    selectedRemoteNames = emptySet()
+                                                }
+                                                selectedRemoteNames.isNotEmpty() -> {
+                                                    selectedLocalPaths = setOf(entry.path)
+                                                    selectedRemoteNames = emptySet()
+                                                }
+                                                entry.isDir -> openLocalDir(entry)
+                                                else -> {
+                                                    selectedLocalPaths = setOf(entry.path)
+                                                    selectedRemoteNames = emptySet()
+                                                }
+                                            }
+                                        },
+                                        onLongClick = {
+                                            selectedRemoteNames = emptySet()
+                                            selectedLocalPaths = selectedLocalPaths + entry.path
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    PaneHeader(
+                        title = stringResource(R.string.sftp_remote),
+                        path = remotePath.ifBlank { "/" },
+                        canGoUp = remotePath.isNotBlank() && remotePath != "/" && activeTransfer == null,
+                        canCreate = connected && activeTransfer == null,
+                        onUp = { remoteUp() },
+                        onCreate = { newFolderPane = Pane.Remote },
+                    )
+                    PaneContent(
+                        loading = remoteLoading,
+                        error = remoteError,
+                        empty = remoteEntries.isEmpty(),
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                    ) {
+                        LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            items(remoteEntries, key = { it.name }) { entry ->
+                                EntryRow(
+                                    name = if (entry.isLink) "${entry.name} ↗" else entry.name,
+                                    isDir = entry.isDir,
+                                    detail = entryDetail(entry.isDir, entry.size, entry.modifiedAt),
+                                    selected = entry.name in selectedRemoteNames,
+                                    enabled = activeTransfer == null,
+                                    onClick = {
+                                        when {
+                                            selectedRemoteNames.isNotEmpty() -> {
+                                                selectedRemoteNames = toggleSelection(selectedRemoteNames, entry.name)
+                                                selectedLocalPaths = emptySet()
+                                            }
+                                            selectedLocalPaths.isNotEmpty() -> {
+                                                selectedRemoteNames = setOf(entry.name)
+                                                selectedLocalPaths = emptySet()
+                                            }
+                                            entry.isDir -> openRemoteDir(entry)
+                                            else -> {
+                                                selectedRemoteNames = setOf(entry.name)
+                                                selectedLocalPaths = emptySet()
+                                            }
+                                        }
+                                    },
+                                    onLongClick = {
+                                        selectedLocalPaths = emptySet()
+                                        selectedRemoteNames = selectedRemoteNames + entry.name
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            activeTransfer?.let { progress ->
+                val done = transferTick
+                val total = progress.total.get()
+                LuminSoftPanel {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            stringResource(
+                                if (transferUploading) R.string.sftp_transfer_uploading else R.string.sftp_transfer_downloading,
+                                transferName,
+                            ),
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LuminColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        LuminTextAction(onClick = { cancelTransfer() }) {
+                            Text(stringResource(R.string.sftp_cancel_transfer))
+                        }
+                    }
+                    if (total > 0) {
+                        LinearProgressIndicator(
+                            progress = { (done.toFloat() / total).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            "${formatFileSize(done)} / ${formatFileSize(total)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LuminColors.TextMuted,
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text(
+                            formatFileSize(done),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LuminColors.TextMuted,
+                        )
+                    }
+                }
+            }
+
+            if (selectionCount > 0) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        stringResource(R.string.sftp_selected_count, selectionCount),
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LuminColors.Accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    LuminTextAction(onClick = { selectAll() }) {
+                        Text(stringResource(R.string.sftp_select_all))
+                    }
+                    LuminTextAction(onClick = { clearSelection() }) {
+                        Text(stringResource(R.string.sftp_clear_selection))
+                    }
+                }
+            } else {
+                Text(
+                    stringResource(R.string.sftp_select_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = LuminColors.TextMuted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                LuminPrimaryButton(
+                    onClick = {
+                        when {
+                            !hasLocalPermission -> message = context.getString(R.string.sftp_storage_permission_first)
+                            selectedLocalPaths.isEmpty() -> message = context.getString(R.string.sftp_select_local_first)
+                            else -> uploadSelected()
+                        }
+                    },
+                    enabled = connected && activeTransfer == null && selectedLocalPaths.isNotEmpty(),
+                ) { Text(stringResource(R.string.sftp_upload)) }
+                LuminPrimaryButton(
+                    onClick = {
+                        when {
+                            !hasLocalPermission -> message = context.getString(R.string.sftp_storage_permission_first)
+                            selectedRemoteNames.isEmpty() -> message = context.getString(R.string.sftp_select_remote_first)
+                            else -> downloadSelected()
+                        }
+                    },
+                    enabled = connected && activeTransfer == null && selectedRemoteNames.isNotEmpty(),
+                ) { Text(stringResource(R.string.sftp_download)) }
+                LuminSecondaryButton(
+                    onClick = {
+                        singleLocalFile?.let { editing = EditTarget(Pane.Local, it.path, it.name) }
+                            ?: singleRemoteFile?.let { editing = EditTarget(Pane.Remote, joinRemotePath(remotePath, it.name), it.name) }
+                    },
+                    enabled = activeTransfer == null && (singleLocalFile != null || singleRemoteFile != null),
+                ) { Text(stringResource(R.string.sftp_edit)) }
+                LuminSecondaryButton(
+                    onClick = { renameSelected() },
+                    enabled = activeTransfer == null && selectionCount == 1,
+                ) { Text(stringResource(R.string.rename)) }
+                LuminDangerButton(
+                    onClick = { deleteSelected() },
+                    enabled = activeTransfer == null && selectionCount > 0,
+                ) { Text(stringResource(R.string.delete)) }
+            }
+        }
+    }
+
+    if (showPasswordDialog) {
+        var input by remember { mutableStateOf("") }
+        Dialog(onDismissRequest = { leave() }) {
+            LuminDialogCard {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(stringResource(R.string.enter_password), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
+                    Text(stringResource(R.string.sftp_password_prompt_hint), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextMuted)
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        label = { Text(stringResource(R.string.password)) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = LuminControlShape,
+                        colors = luminTextFieldColors(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        LuminSecondaryButton(onClick = { leave() }, modifier = Modifier.weight(1f)) {
+                            Text(stringResource(R.string.cancel))
+                        }
+                        LuminPrimaryButton(
+                            onClick = {
+                                if (input.isEmpty()) {
+                                    message = context.getString(R.string.enter_password)
+                                } else {
+                                    showPasswordDialog = false
+                                    sessionConn = conn.copy(password = input, authMethod = "password")
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(stringResource(R.string.confirm)) }
+                    }
+                }
+            }
+        }
+    }
+
+    renameTarget?.let { target ->
+        var input by remember(target) { mutableStateOf(target.oldName) }
+        Dialog(onDismissRequest = { renameTarget = null }) {
+            LuminDialogCard {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(stringResource(R.string.rename), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        label = { Text(stringResource(R.string.sftp_new_name)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = LuminControlShape,
+                        colors = luminTextFieldColors(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        LuminSecondaryButton(onClick = { renameTarget = null }, modifier = Modifier.weight(1f)) {
+                            Text(stringResource(R.string.cancel))
+                        }
+                        LuminPrimaryButton(
+                            onClick = {
+                                val name = input
+                                renameTarget = null
+                                renameEntry(target, name)
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(stringResource(R.string.confirm)) }
+                    }
+                }
+            }
+        }
+    }
+
+    newFolderPane?.let { pane ->
+        var input by remember(pane) { mutableStateOf("") }
+        Dialog(onDismissRequest = { newFolderPane = null }) {
+            LuminDialogCard {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(stringResource(R.string.new_folder), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        label = { Text(stringResource(R.string.sftp_folder_name)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = LuminControlShape,
+                        colors = luminTextFieldColors(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        LuminSecondaryButton(onClick = { newFolderPane = null }, modifier = Modifier.weight(1f)) {
+                            Text(stringResource(R.string.cancel))
+                        }
+                        LuminPrimaryButton(
+                            onClick = {
+                                val name = input
+                                newFolderPane = null
+                                createFolder(pane, name)
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(stringResource(R.string.confirm)) }
+                    }
+                }
+            }
+        }
+    }
+
+    deleteTargets?.let { targets ->
+        ConfirmDialog(
+            title = stringResource(R.string.sftp_delete_confirm_title),
+            text = if (targets.size == 1) {
+                stringResource(R.string.sftp_delete_confirm_message, targets.first().name)
+            } else {
+                stringResource(R.string.sftp_delete_confirm_multi, targets.size)
+            },
+            onCancel = { deleteTargets = null },
+            onConfirm = {
+                deleteTargets = null
+                performDelete(targets)
+            },
+        )
+    }
+
+    pendingOverwrite?.let { prompt ->
+        ActionConfirmDialog(
+            title = stringResource(R.string.sftp_overwrite_title),
+            text = if (prompt.count > 1) {
+                stringResource(R.string.sftp_overwrite_message_multi, prompt.count)
+            } else {
+                stringResource(R.string.sftp_overwrite_message, prompt.name)
+            },
+            confirmLabel = stringResource(R.string.sftp_continue),
+            onCancel = { pendingOverwrite = null },
+            onConfirm = {
+                pendingOverwrite = null
+                prompt.proceed()
+            },
+        )
+    }
+
+    if (showLeaveConfirm) {
+        ActionConfirmDialog(
+            title = stringResource(R.string.sftp_leave_title),
+            text = stringResource(R.string.sftp_leave_message),
+            confirmLabel = stringResource(R.string.sftp_leave_confirm),
+            onCancel = { showLeaveConfirm = false },
+            onConfirm = {
+                showLeaveConfirm = false
+                transferRef.get()?.cancelled?.set(true)
+                leave()
+            },
+        )
+    }
+
+    editing?.let { target ->
+        FileEditorScreen(
+            target = target,
+            remote = remote,
+            onClose = { editing = null },
+            onSaved = {
+                scope.launch {
+                    if (connected) runCatching { loadRemote(remotePath) }
+                    if (hasLocalPermission && localPath.isNotBlank()) runCatching { loadLocal(localPath) }
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun PaneHeader(
+    title: String,
+    path: String,
+    canGoUp: Boolean,
+    canCreate: Boolean,
+    onUp: () -> Unit,
+    onCreate: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        PaneIconButton("↑", enabled = canGoUp, onClick = onUp)
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.labelMedium, color = LuminColors.TextSecondary)
+            Text(
+                path,
+                style = MaterialTheme.typography.bodySmall,
+                color = LuminColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        PaneIconButton("＋", enabled = canCreate, onClick = onCreate)
+    }
+}
+
+@Composable
+private fun PaneIconButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+    Text(
+        label,
+        color = if (enabled) LuminColors.Accent else LuminColors.TextMuted,
+        style = MaterialTheme.typography.titleMedium,
+        modifier = Modifier
+            .clip(LuminControlShape)
+            .background(LuminColors.SurfaceSunken)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+    )
+}
+
+@Composable
+private fun PaneContent(
+    loading: Boolean,
+    error: String?,
+    empty: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Box(modifier, contentAlignment = Alignment.Center) {
+        when {
+            loading -> Text(stringResource(R.string.sftp_loading), color = LuminColors.TextMuted)
+            error != null -> Text(
+                error,
+                color = LuminColors.Danger,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(12.dp),
+            )
+            empty -> LuminEmptyHint(stringResource(R.string.sftp_empty_dir))
+            else -> content()
+        }
+    }
+}
+
+@Composable
+private fun EntryRow(
+    name: String,
+    isDir: Boolean,
+    detail: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(LuminControlShape)
+            .background(if (selected) LuminColors.Accent.copy(alpha = 0.18f) else LuminColors.SurfaceSunken)
+            .combinedClickable(enabled = enabled, onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(if (isDir) "📁" else "📄", style = MaterialTheme.typography.bodyMedium)
+        Column(Modifier.weight(1f)) {
+            Text(
+                name,
+                style = MaterialTheme.typography.bodyMedium,
+                color = LuminColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (detail.isNotBlank()) {
+                Text(
+                    detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = LuminColors.TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActionConfirmDialog(
+    title: String,
+    text: String,
+    confirmLabel: String,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    Dialog(onDismissRequest = onCancel) {
+        LuminDialogCard {
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text(title, style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
+                Text(text, style = MaterialTheme.typography.bodyMedium, color = LuminColors.TextSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    LuminSecondaryButton(onClick = onCancel, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                    LuminPrimaryButton(onClick = onConfirm, modifier = Modifier.weight(1f)) {
+                        Text(confirmLabel)
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun toggleSelection(current: Set<String>, key: String): Set<String> =
+    if (key in current) current - key else current + key
+
+internal fun isWithinRoot(path: String, root: String): Boolean {
+    val normalizedRoot = root.trimEnd('/')
+    if (normalizedRoot.isEmpty()) return path.startsWith("/")
+    return path == normalizedRoot || path.startsWith("$normalizedRoot/")
+}
+
+internal fun relativeToRoot(path: String, root: String): String {
+    val normalizedRoot = root.trimEnd('/')
+    if (normalizedRoot.isEmpty()) return path.ifBlank { "/" }
+    return when {
+        path == normalizedRoot -> "/"
+        path.startsWith("$normalizedRoot/") -> path.removePrefix(normalizedRoot)
+        else -> path
+    }
+}
+
+private fun entryDetail(isDir: Boolean, size: Long, modifiedAt: Long): String {
+    val time = formatModifiedTime(modifiedAt)
+    if (isDir) return time
+    val sizeText = formatFileSize(size)
+    return if (time.isBlank()) sizeText else "$sizeText · $time"
+}
+
+private fun hasLocalStoragePermission(context: Context): Boolean =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Environment.isExternalStorageManager()
+    } else {
+        context.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED &&
+            context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    }

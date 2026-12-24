@@ -137,6 +137,15 @@ object AppLog {
         }
     }
 
+    /** 崩溃时同步落盘：进程即将退出，不能走异步队列 */
+    fun crash(tag: String, msg: String, err: Throwable) {
+        val file = logFile ?: return
+        runCatching {
+            val at = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+            file.appendText("$at E/$tag: $msg\n${err.stackTraceToString()}\n")
+        }
+    }
+
     private fun write(level: String, tag: String, msg: String) {
         when (level) {
             "E" -> Log.e(TAG, "$tag $msg")

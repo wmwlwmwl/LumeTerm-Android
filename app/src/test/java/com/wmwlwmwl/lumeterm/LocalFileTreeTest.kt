@@ -1,0 +1,65 @@
+package com.wmwlwmwl.lumeterm
+
+import java.io.File
+import java.nio.file.Files
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class LocalFileTreeTest {
+    @Test
+    fun listsCreatesRenamesAndDeletes() {
+        val root = Files.createTempDirectory("lumeterm-local-tree").toFile()
+        try {
+            File(root, "b.txt").writeText("hello")
+            File(root, "sub").mkdir()
+            File(root, "sub/child.txt").writeText("child")
+
+            val entries = LocalFileTree.list(root)
+            assertEquals(listOf("sub", "b.txt"), entries.map { it.name })
+            assertEquals(5L, entries.first { it.name == "b.txt" }.size)
+
+            val created = LocalFileTree.mkdir(root, "newdir")
+            assertTrue(created.isDirectory)
+            assertFailsWith<Exception> { LocalFileTree.mkdir(root, "newdir") }
+
+            val renamed = LocalFileTree.rename(File(root, "b.txt"), "c.txt")
+            assertTrue(renamed.exists())
+            assertFalse(File(root, "b.txt").exists())
+            assertFailsWith<Exception> { LocalFileTree.rename(File(root, "c.txt"), "sub") }
+
+            LocalFileTree.delete(File(root, "sub"))
+            assertFalse(File(root, "sub").exists())
+            assertTrue(File(root, "c.txt").exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun writesAndOverwritesLocalFiles() {
+        val root = Files.createTempDirectory("lumeterm-local-write").toFile()
+        try {
+            val firstTemp = LocalFileTree.createTempOutput(root, "a.txt")
+            firstTemp.writeText("first")
+            LocalFileTree.commitTemp(firstTemp, File(root, "a.txt"))
+            assertEquals("first", File(root, "a.txt").readText())
+
+            val secondTemp = LocalFileTree.createTempOutput(root, "a.txt")
+            secondTemp.writeText("second")
+            LocalFileTree.commitTemp(secondTemp, File(root, "a.txt"))
+            assertEquals("second", File(root, "a.txt").readText())
+            assertFalse(secondTemp.exists())
+
+            val dir = LocalFileTree.ensureDir(root, "folder")
+            assertTrue(dir.isDirectory)
+            assertEquals(dir, LocalFileTree.ensureDir(root, "folder"))
+            assertFailsWith<Exception> { LocalFileTree.createTempOutput(root, "folder") }
+            assertFailsWith<Exception> { LocalFileTree.commitTemp(File(root, "missing.tmp"), dir) }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+}

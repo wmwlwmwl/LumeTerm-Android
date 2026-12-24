@@ -1,5 +1,7 @@
 package com.wmwlwmwl.lumeterm
 
+import android.app.AlertDialog
+import android.content.Context
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -22,6 +24,49 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+suspend fun confirmHostKeyDialog(
+    context: Context,
+    info: HostKeyConfirm,
+    trackDialog: (AlertDialog) -> AlertDialog = { it },
+    onDialogDismissed: (AlertDialog) -> Unit = {},
+    onCancel: () -> Unit = {},
+): HostKeyAction = withContext(Dispatchers.Main) {
+    val result = CompletableDeferred<HostKeyAction>()
+    val message = buildString {
+        append(context.getString(if (info.changed) R.string.host_key_changed_prompt else R.string.host_key_first_prompt))
+        append("\n\n${context.getString(R.string.host_and_port, info.host, info.port)}")
+        append("\n\n${context.getString(R.string.key_fingerprint, info.fingerprint)}")
+        append("\n\n${context.getString(R.string.host_key_accept_hint)}")
+    }
+    fun completeIfPending(action: HostKeyAction) {
+        if (!result.isCompleted) result.complete(action)
+    }
+    fun cancelNow() {
+        onCancel()
+        completeIfPending(HostKeyAction.Cancel)
+    }
+    trackDialog(
+        AlertDialog.Builder(context)
+            .setTitle(context.getString(R.string.host_key_confirmation))
+            .setMessage(message)
+            .setNegativeButton(context.getString(R.string.cancel)) { _, _ -> cancelNow() }
+            .setNeutralButton(context.getString(R.string.accept_once)) { _, _ -> completeIfPending(HostKeyAction.AcceptOnce) }
+            .setPositiveButton(context.getString(R.string.accept_and_save)) { _, _ -> completeIfPending(HostKeyAction.AcceptAndSave) }
+            .show()
+    ).apply {
+        setCanceledOnTouchOutside(false)
+        setOnCancelListener { cancelNow() }
+        setOnDismissListener {
+            onDialogDismissed(this)
+            completeIfPending(HostKeyAction.Cancel)
+        }
+    }
+    result.await()
+}
 
 @Composable
 fun ConfirmDialog(title: String, text: String, onCancel: () -> Unit, onConfirm: () -> Unit) {

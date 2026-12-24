@@ -54,7 +54,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import java.util.ConcurrentModificationException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
@@ -62,7 +61,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: String?, quickCommandsRaw: String, onBack: () -> Unit, onManageQuickCommands: () -> Unit = {}, onFontSizeChanged: (Int) -> Unit = {}, onConnectionReady: (Connection, Boolean) -> Unit = { _, _ -> }) {
+fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: String?, quickCommandsRaw: String, onBack: () -> Unit, onManageQuickCommands: () -> Unit = {}, onOpenFileManager: () -> Unit = {}, onFontSizeChanged: (Int) -> Unit = {}, onConnectionReady: (Connection, Boolean) -> Unit = { _, _ -> }) {
     var sshConn by remember(conn.id) { mutableStateOf(conn) }
     var pendingRememberPassword by remember(conn.id) { mutableStateOf(false) }
     var retryNonce by remember(conn.id) { mutableStateOf(0) }
@@ -302,45 +301,20 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             }
         }
     }
-    suspend fun confirmHostKey(info: HostKeyConfirm): HostKeyAction = withContext(Dispatchers.Main) {
-        val result = CompletableDeferred<HostKeyAction>()
-        val message = buildString {
-            append(context.getString(if (info.changed) R.string.host_key_changed_prompt else R.string.host_key_first_prompt))
-            append("\n\n${context.getString(R.string.host_and_port, info.host, info.port)}")
-            append("\n\n${context.getString(R.string.key_fingerprint, info.fingerprint)}")
-            append("\n\n${context.getString(R.string.host_key_accept_hint)}")
-        }
-        fun cancelNow() {
+    suspend fun confirmHostKey(info: HostKeyConfirm): HostKeyAction = confirmHostKeyDialog(
+        context = context,
+        info = info,
+        trackDialog = ::trackDialog,
+        onDialogDismissed = { activeDialogs.remove(it) },
+        onCancel = {
             closingPage = true
             shell?.close()
             shell = null
             shellReady = false
             connecting = false
-            if (!result.isCompleted) result.complete(HostKeyAction.Cancel)
             onBack()
-        }
-        // 页面 dispose 只 dismiss 时也要 complete，避免握手 runBlocking 挂死
-        fun completeIfPending(action: HostKeyAction) {
-            if (!result.isCompleted) result.complete(action)
-        }
-        trackDialog(
-            AlertDialog.Builder(context)
-                .setTitle(context.getString(R.string.host_key_confirmation))
-                .setMessage(message)
-                .setNegativeButton(context.getString(R.string.cancel)) { _, _ -> cancelNow() }
-                .setNeutralButton(context.getString(R.string.accept_once)) { _, _ -> completeIfPending(HostKeyAction.AcceptOnce) }
-                .setPositiveButton(context.getString(R.string.accept_and_save)) { _, _ -> completeIfPending(HostKeyAction.AcceptAndSave) }
-                .show()
-        ).apply {
-            setCanceledOnTouchOutside(false)
-            setOnCancelListener { cancelNow() }
-            setOnDismissListener {
-                activeDialogs.remove(this)
-                completeIfPending(HostKeyAction.Cancel)
-            }
-        }
-        result.await()
-    }
+        },
+    )
 
     val showConnectionFailedPrompt = { errorText: String ->
         var handled = false
@@ -844,6 +818,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                 onToggleCtrlMode = { ctrlMode = !ctrlMode },
                 onToggleInputBar = { val next = !showInputBar; showInputBar = next; store.saveShowInputBar(next) },
                 onOpenQuickCommands = { openQuickCommands() },
+                onOpenFileManager = onOpenFileManager,
             )
         }
     }

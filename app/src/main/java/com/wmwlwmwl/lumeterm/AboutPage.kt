@@ -179,6 +179,7 @@ fun AboutPage(onBack: () -> Unit, knownUpdate: AppUpdateInfo? = null) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(stringResource(R.string.license_title), style = MaterialTheme.typography.titleMedium, color = LuminColors.TextPrimary)
                 Text(stringResource(R.string.license_summary), style = MaterialTheme.typography.bodyMedium, color = LuminColors.TextSecondary)
+                Text(stringResource(R.string.license_third_party), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextMuted)
             }
         }
     }

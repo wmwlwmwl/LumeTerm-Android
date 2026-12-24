@@ -1,0 +1,387 @@
+package com.wmwlwmwl.lumeterm
+
+import android.graphics.Typeface
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import io.github.rosemoe.sora.event.ContentChangeEvent
+import io.github.rosemoe.sora.lang.Language
+import io.github.rosemoe.sora.langs.textmate.TextMateColorScheme
+import io.github.rosemoe.sora.widget.CodeEditor
+import io.github.rosemoe.sora.widget.schemes.EditorColorScheme
+import io.github.rosemoe.sora.widget.schemes.SchemeDarcula
+import io.github.rosemoe.sora.widget.schemes.SchemeVS2019
+import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal data class EditTarget(val pane: Pane, val path: String, val name: String)
+
+@Composable
+internal fun FileEditorScreen(
+    target: EditTarget,
+    remote: SftpRemote?,
+    onClose: () -> Unit,
+    onSaved: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val darkTheme = LuminColors.isDark
+    var message by remember { mutableStateOf("") }
+    LaunchedEffect(message) {
+        if (message.isNotBlank()) {
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            message = ""
+        }
+    }
+    var loading by remember(target) { mutableStateOf(true) }
+    var loadError by remember(target) { mutableStateOf<String?>(null) }
+    var loadFatal by remember(target) { mutableStateOf(false) }
+    var decoded by remember(target) { mutableStateOf<DecodedText?>(null) }
+    var stamp by remember(target) { mutableStateOf<FileStamp?>(null) }
+    var dirty by remember(target) { mutableStateOf(false) }
+    var saving by remember(target) { mutableStateOf(false) }
+    var saveError by remember(target) { mutableStateOf<String?>(null) }
+    var conflict by remember(target) { mutableStateOf(false) }
+    var closeAfterSave by remember(target) { mutableStateOf(false) }
+    var showUnsaved by remember(target) { mutableStateOf(false) }
+    val editorRef = remember(target) { mutableStateOf<CodeEditor?>(null) }
+    val fallbackScheme = remember(darkTheme) { if (darkTheme) SchemeDarcula() else SchemeVS2019() }
+    var colorScheme by remember { mutableStateOf<EditorColorScheme?>(null) }
+    var language by remember(target) { mutableStateOf<Language?>(null) }
+
+    suspend fun loadFile() {
+        loading = true
+        loadError = null
+        loadFatal = false
+        saveError = null
+        try {
+            withContext(Dispatchers.IO) { EditorLanguages.ensureLoaded(context) }
+            val bytes: ByteArray
+            val newStamp: FileStamp?
+            if (target.pane == Pane.Local) {
+                val result = withContext(Dispatchers.IO) { readLocalTextFile(File(target.path)) }
+                bytes = result.first
+                newStamp = result.second
+            } else {
+                val r = remote ?: throw IOException("SFTP 未连接")
+                bytes = r.readBytes(target.path, MAX_EDIT_BYTES.toLong())
+                newStamp = r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
+            }
+            val d = withContext(Dispatchers.IO) { decodeText(bytes) }
+            decoded = d
+            stamp = newStamp
+            dirty = false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            loadFatal = e is FileTooLargeException || e is UnsupportedTextFileException
+            loadError = context.userErrorText(e)
+        } finally {
+            loading = false
+        }
+    }
+
+    LaunchedEffect(target) { loadFile() }
+
+    LaunchedEffect(decoded, darkTheme) {
+        if (decoded != null) colorScheme = EditorLanguages.colorScheme(darkTheme)
+    }
+
+    LaunchedEffect(decoded, target.name) {
+        if (decoded != null) language = EditorLanguages.languageFor(target.name)
+    }
+
+    LaunchedEffect(decoded, editorRef.value) {
+        val d = decoded ?: return@LaunchedEffect
+        val editor = editorRef.value ?: return@LaunchedEffect
+        if (editor.text.toString() != d.text) editor.setText(d.text)
+        dirty = false
+    }
+
+    DisposableEffect(editorRef.value) {
+        val editor = editorRef.value
+        val receipt = editor?.subscribeEvent(ContentChangeEvent::class.java) { event, _ ->
+            if (event.action != ContentChangeEvent.ACTION_SET_NEW_TEXT) dirty = true
+        }
+        onDispose { receipt?.unsubscribe() }
+    }
+
+    DisposableEffect(target) {
+        onDispose {
+            val editor = editorRef.value ?: return@onDispose
+            (editor.colorScheme as? TextMateColorScheme)?.detachEditor(editor)
+            editor.release()
+        }
+    }
+
+    fun save(force: Boolean = false, closeAfter: Boolean = false) {
+        val d = decoded ?: return
+        val editor = editorRef.value ?: return
+        if (saving) return
+        val text = editor.text.toString()
+        saving = true
+        saveError = null
+        scope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) { encodeText(text, d.charset, d.lineEnding, d.bom) }
+                if (!force) {
+                    val changed = withContext(Dispatchers.IO) {
+                        if (target.pane == Pane.Local) {
+                            val current = localStamp(File(target.path))
+                            current != null && current != stamp
+                        } else {
+                            val current = remote?.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
+                            current != null && current != stamp
+                        }
+                    }
+                    if (changed) {
+                        closeAfterSave = closeAfter
+                        conflict = true
+                        saving = false
+                        return@launch
+                    }
+                }
+                // 写入不可取消：返回键已拦截，但页面被销毁时也要把文件写完，避免半截文件
+                val newStamp = withContext(NonCancellable + Dispatchers.IO) {
+                    if (target.pane == Pane.Local) {
+                        val file = File(target.path)
+                        writeLocalTextFile(file, bytes)
+                        localStamp(file)
+                    } else {
+                        val r = remote ?: throw IOException("SFTP 未连接")
+                        r.writeBytes(target.path, bytes)
+                        r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
+                    }
+                }
+                stamp = newStamp
+                dirty = false
+                message = context.getString(R.string.editor_saved)
+                onSaved()
+                if (closeAfter) onClose()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val errorText = context.userErrorText(e)
+                saveError = errorText
+                message = context.getString(R.string.editor_save_failed, errorText)
+            } finally {
+                saving = false
+            }
+        }
+    }
+
+    fun requestBack() {
+        if (saving) {
+            message = context.getString(R.string.editor_saving)
+            return
+        }
+        if (dirty) showUnsaved = true else onClose()
+    }
+
+    BackHandler { requestBack() }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(LuminColors.SurfaceBase)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitPointerEvent()
+                    }
+                }
+            }
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        LuminPageHeader(
+            title = target.name,
+            subtitle = target.path,
+            onBack = { requestBack() },
+            actions = {
+                LuminPrimaryButton(onClick = { save() }, enabled = decoded != null && !saving) {
+                    Text(stringResource(if (saving) R.string.editor_saving else R.string.editor_save))
+                }
+            },
+        )
+
+        decoded?.let { d ->
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    buildString {
+                        if (language != null) languageNameFor(target.name)?.let { append("$it · ") }
+                        append("${d.charset.displayName()} · ${d.lineEnding.name}")
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = LuminColors.TextMuted,
+                )
+                if (dirty) {
+                    Text(
+                        stringResource(R.string.editor_dirty),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LuminColors.Accent,
+                    )
+                }
+                saveError?.let {
+                    Text(
+                        it,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LuminColors.Danger,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .weight(1f),
+        ) {
+            when {
+                loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(stringResource(R.string.editor_loading), color = LuminColors.TextMuted)
+                }
+                loadError != null -> Box(
+                    Modifier.fillMaxSize().padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LuminEmptyState(
+                        title = stringResource(R.string.editor_open_failed),
+                        description = loadError,
+                        actionLabel = stringResource(if (loadFatal) R.string.back else R.string.sftp_retry),
+                        onAction = { if (loadFatal) onClose() else scope.launch { loadFile() } },
+                    )
+                }
+                decoded != null -> AndroidView(
+                    modifier = Modifier.fillMaxSize().clip(LuminControlShape),
+                    factory = { ctx ->
+                        CodeEditor(ctx).apply {
+                            setTypefaceText(Typeface.MONOSPACE)
+                            setTypefaceLineNumber(Typeface.MONOSPACE)
+                            setTextSize(14f)
+                            setLineSpacing(0f, 1.2f)
+                            setTabWidth(4)
+                            setWordwrap(true)
+                            setLineNumberEnabled(true)
+                            setHighlightCurrentLine(true)
+                            setHighlightBracketPair(true)
+                            setEditable(true)
+                            setScalable(true)
+                            setColorScheme(colorScheme ?: fallbackScheme)
+                            language?.let { setEditorLanguage(it) }
+                            editorRef.value = this
+                        }
+                    },
+                    update = { editor ->
+                        editorRef.value = editor
+                        val scheme = colorScheme ?: fallbackScheme
+                        if (editor.colorScheme !== scheme) {
+                            runCatching { editor.setColorScheme(scheme) }
+                                .onFailure { AppLog.e("Editor", "apply color scheme failed", it) }
+                        }
+                        val lang = language
+                        if (lang != null && editor.editorLanguage !== lang) {
+                            runCatching { editor.setEditorLanguage(lang) }
+                                .onFailure { AppLog.e("Editor", "apply language failed", it) }
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    if (showUnsaved) {
+        Dialog(onDismissRequest = { showUnsaved = false }) {
+            LuminDialogCard {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(stringResource(R.string.editor_unsaved_title), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
+                    Text(stringResource(R.string.editor_unsaved_message), style = MaterialTheme.typography.bodyMedium, color = LuminColors.TextSecondary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        LuminSecondaryButton(
+                            onClick = { showUnsaved = false; onClose() },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(stringResource(R.string.editor_discard)) }
+                        LuminSecondaryButton(
+                            onClick = { showUnsaved = false },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(stringResource(R.string.cancel)) }
+                        LuminPrimaryButton(
+                            onClick = { showUnsaved = false; save(closeAfter = true) },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(stringResource(R.string.editor_save)) }
+                    }
+                }
+            }
+        }
+    }
+
+    if (conflict) {
+        Dialog(onDismissRequest = { conflict = false }) {
+            LuminDialogCard {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(stringResource(R.string.editor_conflict_title), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
+                    Text(stringResource(R.string.editor_conflict_message), style = MaterialTheme.typography.bodyMedium, color = LuminColors.TextSecondary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        LuminSecondaryButton(
+                            onClick = { conflict = false },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(stringResource(R.string.cancel)) }
+                        LuminSecondaryButton(
+                            onClick = { conflict = false; scope.launch { loadFile() } },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(stringResource(R.string.editor_reload)) }
+                        LuminPrimaryButton(
+                            onClick = { conflict = false; save(force = true, closeAfter = closeAfterSave) },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(stringResource(R.string.editor_overwrite)) }
+                    }
+                }
+            }
+        }
+    }
+}

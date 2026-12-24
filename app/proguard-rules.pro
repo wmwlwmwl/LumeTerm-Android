@@ -14,3 +14,17 @@
 # --- Termux terminal-emulator：JNI 回调/签名依赖类名方法名 ---
 -keep class com.termux.terminal.** { *; }
 -keep class com.termux.view.** { *; }
+
+# --- Sora Editor TextMate / tm4e：Gson 反射反序列化，R8 不能把模型类标成 abstract 或混淆字段 ---
+-keep class org.eclipse.tm4e.languageconfiguration.internal.model.** { *; }
+-keep class io.github.rosemoe.sora.langs.textmate.registry.model.** { *; }
+-keep class io.github.rosemoe.sora.langs.textmate.registry.reader.LanguageDefinitionReader$LanguageDefinitionList { *; }
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-dontwarn org.eclipse.tm4e.**
+-dontwarn org.snakeyaml.**
+
+# --- joni（TextMate 正则引擎）：R8 枚举拆箱会破坏 QuantifierNode 静态初始化，高亮线程 NPE 闪退 ---
+-keep class org.joni.** { *; }
+-keep class org.jcodings.** { *; }
+-dontwarn org.joni.**
+-dontwarn org.jcodings.**

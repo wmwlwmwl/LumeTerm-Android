@@ -142,6 +142,110 @@ internal class SerializedShellIo {
     fun <T> withLock(block: () -> T): T = lock.withLock(block)
 }
 
+internal suspend fun connectSshSession(
+    store: LocalStore,
+    conn: Connection,
+    confirmHostKey: suspend (HostKeyConfirm) -> HostKeyAction,
+    resolveText: (Int, Array<out Any>) -> String,
+    onStatus: (String) -> Unit = {},
+    onSessionCreated: (Session) -> Unit = {},
+): Session = withContext(Dispatchers.IO) {
+    val t0 = System.currentTimeMillis()
+    fun elapsed() = System.currentTimeMillis() - t0
+    fun text(id: Int, vararg args: Any): String = resolveText(id, args)
+    AppLog.i("SSH", "connect begin ${conn.username}@${conn.host}:${conn.port} auth=${conn.authMethod} proxy=${conn.proxyMode}")
+    onStatus(text(R.string.ssh_preparing_connection, conn.host, conn.port))
+    if (conn.authMethod == "privateKey" && conn.privateKey.isBlank()) {
+        AppLog.e("SSH", "missing private key")
+        throw IllegalStateException(text(R.string.ssh_missing_private_key))
+    }
+    if (conn.authMethod != "privateKey" && conn.password.isBlank()) {
+        AppLog.e("SSH", "missing password")
+        throw IllegalStateException(text(R.string.ssh_missing_password))
+    }
+
+    onStatus(text(R.string.ssh_creating_session))
+    val hostKeyRejected = AtomicBoolean(false)
+    val jsch = JSch().apply {
+        hostKeyRepository = LocalHostKeyRepository(store, conn.host, conn.port, hostKeyRejected, confirmHostKey)
+    }
+    if (conn.authMethod == "privateKey") {
+        jsch.addIdentity(
+            "lumin-${conn.id}",
+            conn.privateKey.toByteArray(),
+            null,
+            conn.passphrase.ifBlank { null }?.toByteArray(),
+        )
+    }
+    val nextSession = jsch.getSession(conn.username, conn.host, conn.port).apply {
+        resolveProxy(store, conn)?.let { setProxy(it) }
+        if (conn.authMethod != "privateKey") {
+            setUserInfo(PasswordUserInfo(conn.password))
+        }
+        setConfig("StrictHostKeyChecking", "yes")
+        setConfig("server_host_key", hostKeyAlgorithmsForConnection(conn.allowLegacySshRsa))
+        setConfig("PreferredAuthentications", if (conn.authMethod == "privateKey") "publickey" else "keyboard-interactive,password")
+        // 握手超时；连上后必须清零，否则 SO_TIMEOUT 会杀读线程
+        timeout = 15000
+    }
+    onSessionCreated(nextSession)
+    onStatus(text(R.string.ssh_connecting_socket))
+    val tSock = System.currentTimeMillis()
+    runCatching { nextSession.connect(15000) }
+        .getOrElse {
+            AppLog.e("SSH", "session.connect failed after ${elapsed()}ms", it)
+            if (hostKeyRejected.get() || it is CancellationException || it.cause is HostKeyRejectedException || it.message.orEmpty().contains("主机密钥未接受")) {
+                throw HostKeyRejectedException()
+            }
+            val message = it.message.orEmpty()
+            if (message.contains("Auth fail", ignoreCase = true) || message.contains("Auth cancel", ignoreCase = true)) {
+                throw IllegalStateException(text(R.string.ssh_authentication_error, message), it)
+            } else {
+                throw IllegalStateException(text(R.string.ssh_connection_error, message.ifBlank { it.javaClass.simpleName }), it)
+            }
+        }
+    AppLog.i("SSH", "session connected in ${System.currentTimeMillis() - tSock}ms (total ${elapsed()}ms)")
+
+    if (hostKeyRejected.get()) {
+        runCatching { nextSession.disconnect() }
+        AppLog.w("SSH", "host key rejected")
+        throw HostKeyRejectedException()
+    }
+    // 连上后取消读超时，并开 keepalive
+    nextSession.timeout = 0
+    runCatching {
+        nextSession.setServerAliveInterval(30_000)
+        nextSession.serverAliveCountMax = 3
+    }
+    nextSession
+}
+
+internal fun resolveProxy(store: LocalStore, conn: Connection): Proxy? {
+    val node = when (conn.proxyMode) {
+        "node" -> store.loadProxyNodes().firstOrNull { it.id == conn.proxyNodeId }
+        "custom" -> ProxyNode(
+            id = "custom",
+            type = conn.proxyType,
+            host = conn.proxyHost,
+            port = conn.proxyPort,
+            username = conn.proxyUsername,
+            password = conn.proxyPassword,
+            allowInsecureTls = conn.proxyAllowInsecureTls,
+        )
+        else -> null
+    } ?: return null
+    if (node.host.isBlank()) return null
+    return when (node.type) {
+        "http" -> ProxyHTTP(node.host, node.port).apply {
+            if (node.username.isNotBlank()) setUserPasswd(node.username, node.password)
+        }
+        "https" -> HttpsProxy(node.host, node.port, node.username, node.password, node.allowInsecureTls)
+        else -> ProxySOCKS5(node.host, node.port).apply {
+            if (node.username.isNotBlank()) setUserPasswd(node.username, node.password)
+        }
+    }
+}
+
 class SshShellSession(
     private val store: LocalStore,
     private val conn: Connection,
@@ -169,73 +273,20 @@ class SshShellSession(
     suspend fun connect() = withContext(Dispatchers.IO) {
         val t0 = System.currentTimeMillis()
         fun elapsed() = System.currentTimeMillis() - t0
-        AppLog.i("SSH", "connect begin ${conn.username}@${conn.host}:${conn.port} auth=${conn.authMethod} proxy=${conn.proxyMode}")
-        onStatus(text(R.string.ssh_preparing_connection, conn.host, conn.port))
-        if (conn.authMethod == "privateKey" && conn.privateKey.isBlank()) {
-            AppLog.e("SSH", "missing private key")
-            throw IllegalStateException(text(R.string.ssh_missing_private_key))
-        }
-        if (conn.authMethod != "privateKey" && conn.password.isBlank()) {
-            AppLog.e("SSH", "missing password")
-            throw IllegalStateException(text(R.string.ssh_missing_password))
-        }
-
-        onStatus(text(R.string.ssh_creating_session))
-        val hostKeyRejected = AtomicBoolean(false)
-        val jsch = JSch().apply {
-            hostKeyRepository = LocalHostKeyRepository(store, conn.host, conn.port, hostKeyRejected, confirmHostKeyRef)
-        }
-        if (conn.authMethod == "privateKey") {
-            jsch.addIdentity(
-                "lumin-${conn.id}",
-                conn.privateKey.toByteArray(),
-                null,
-                conn.passphrase.ifBlank { null }?.toByteArray(),
-            )
-        }
-        val nextSession = jsch.getSession(conn.username, conn.host, conn.port).apply {
-            resolveProxy()?.let { setProxy(it) }
-            if (conn.authMethod != "privateKey") {
-                setUserInfo(PasswordUserInfo(conn.password))
-            }
-            setConfig("StrictHostKeyChecking", "yes")
-            setConfig("server_host_key", hostKeyAlgorithmsForConnection(conn.allowLegacySshRsa))
-            setConfig("PreferredAuthentications", if (conn.authMethod == "privateKey") "publickey" else "keyboard-interactive,password")
-            // 握手超时；连上后必须清零，否则 SO_TIMEOUT 会杀读线程
-            timeout = 15000
-        }
-        io.withLock {
-            if (closed.get()) throw CancellationException(text(R.string.ssh_connection_cancelled))
-            session = nextSession
-        }
-        onStatus(text(R.string.ssh_connecting_socket))
-        val tSock = System.currentTimeMillis()
-        runCatching { nextSession.connect(15000) }
-            .getOrElse {
-                AppLog.e("SSH", "session.connect failed after ${elapsed()}ms", it)
-                if (hostKeyRejected.get() || it is CancellationException || it.cause is HostKeyRejectedException || it.message.orEmpty().contains("主机密钥未接受")) {
-                    throw HostKeyRejectedException()
+        val nextSession = connectSshSession(
+            store = store,
+            conn = conn,
+            confirmHostKey = { confirmHostKeyRef.get().invoke(it) },
+            resolveText = ::text,
+            onStatus = onStatus,
+            onSessionCreated = { s ->
+                io.withLock {
+                    if (closed.get()) throw CancellationException(text(R.string.ssh_connection_cancelled))
+                    session = s
                 }
-                val message = it.message.orEmpty()
-                if (message.contains("Auth fail", ignoreCase = true) || message.contains("Auth cancel", ignoreCase = true)) {
-                    throw IllegalStateException(text(R.string.ssh_authentication_error, message), it)
-                } else {
-                    throw IllegalStateException(text(R.string.ssh_connection_error, message.ifBlank { it.javaClass.simpleName }), it)
-                }
-            }
-        AppLog.i("SSH", "session connected in ${System.currentTimeMillis() - tSock}ms (total ${elapsed()}ms), opening shell")
-
-        if (hostKeyRejected.get()) {
-            runCatching { nextSession.disconnect() }
-            AppLog.w("SSH", "host key rejected")
-            throw HostKeyRejectedException()
-        }
-        // 连上后取消读超时，并开 keepalive
-        nextSession.timeout = 0
-        runCatching {
-            nextSession.setServerAliveInterval(30_000)
-            nextSession.serverAliveCountMax = 3
-        }
+            },
+        )
+        AppLog.i("SSH", "opening shell (total ${elapsed()}ms)")
         onStatus(text(R.string.ssh_opening_shell))
         val tShell = System.currentTimeMillis()
         val nextChannel = nextSession.openChannel("shell") as ChannelShell
@@ -353,32 +404,6 @@ class SshShellSession(
             runCatching { session?.disconnect() }
             channel = null
             session = null
-        }
-    }
-
-    private fun resolveProxy(): Proxy? {
-        val node = when (conn.proxyMode) {
-            "node" -> store.loadProxyNodes().firstOrNull { it.id == conn.proxyNodeId }
-            "custom" -> ProxyNode(
-                id = "custom",
-                type = conn.proxyType,
-                host = conn.proxyHost,
-                port = conn.proxyPort,
-                username = conn.proxyUsername,
-                password = conn.proxyPassword,
-                allowInsecureTls = conn.proxyAllowInsecureTls,
-            )
-            else -> null
-        } ?: return null
-        if (node.host.isBlank()) return null
-        return when (node.type) {
-            "http" -> ProxyHTTP(node.host, node.port).apply {
-                if (node.username.isNotBlank()) setUserPasswd(node.username, node.password)
-            }
-            "https" -> HttpsProxy(node.host, node.port, node.username, node.password, node.allowInsecureTls)
-            else -> ProxySOCKS5(node.host, node.port).apply {
-                if (node.username.isNotBlank()) setUserPasswd(node.username, node.password)
-            }
         }
     }
 
