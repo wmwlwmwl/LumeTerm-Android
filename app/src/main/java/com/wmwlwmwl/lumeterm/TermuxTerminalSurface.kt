@@ -27,6 +27,9 @@ import com.termux.view.TerminalRenderer
 import kotlin.math.hypot
 import kotlin.math.max
 
+/** 单轮最多写进模拟器的字节数：约几毫秒解析量，积压时分轮处理，中间能响应输入 */
+private const val DRAIN_LIMIT_BYTES = 64 * 1024
+
 class TermuxTerminalSurface(context: Context) : View(context) {
     private var textSizePx = 20
     private var renderer = TerminalRenderer(textSizePx, Typeface.MONOSPACE)
@@ -220,18 +223,28 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     private val inbound = ArrayDeque<ByteArray>()
     private val inboundLock = Any()
     private var drainScheduled = false
-    private val drainRunnable = Runnable { drainPendingNow() }
+    private val drainRunnable = Runnable { drainPendingNow(DRAIN_LIMIT_BYTES) }
 
-    /** 把已入队未提交的块同步写进模拟器：清屏/复制/导出前要让画面状态跟上队列 */
-    private fun drainPendingNow() {
-        val batch = synchronized(inboundLock) {
-            drainScheduled = false
-            val out = ArrayList<ByteArray>(inbound.size)
-            while (inbound.isNotEmpty()) out.add(inbound.removeFirst())
-            out
+    /**
+     * 把已入队未提交的块写进模拟器。limitBytes 为单轮上限：积压时按上限分轮，轮间让出主线程，
+     * 否则远端持续高速输出时触摸/返回/Ctrl-C 要等整批解析完。菜单操作传默认值，一次排空。
+     */
+    private fun drainPendingNow(limitBytes: Int = Int.MAX_VALUE) {
+        val batch: ArrayList<ByteArray>
+        val more: Boolean
+        synchronized(inboundLock) {
+            batch = ArrayList(inbound.size)
+            var bytes = 0
+            while (inbound.isNotEmpty() && bytes < limitBytes) {
+                val chunk = inbound.removeFirst()
+                batch.add(chunk)
+                bytes += chunk.size
+            }
+            more = inbound.isNotEmpty()
+            drainScheduled = more
         }
-        if (batch.isEmpty()) return
-        writeBatch(batch)
+        if (batch.isNotEmpty()) writeBatch(batch)
+        if (more) post(drainRunnable)
     }
 
     private fun writeBatch(batch: Collection<ByteArray>) {
