@@ -461,14 +461,16 @@ Local data is unaffected.</string>
     <string name="sftp_overwrite_title">Target already exists</string>
     <string name="sftp_overwrite_message">%1$s already exists. Continuing will overwrite files with the same name.</string>
     <string name="sftp_overwrite_message_multi">%1$d targets already exist. Continuing will overwrite them.</string>
-    <string name="sftp_overwrite_dir_message">%1$s already exists (including folders). Continuing will merge and overwrite files with the same name inside.</string>
-    <string name="sftp_overwrite_dir_message_multi">%1$d targets already exist (including folders). Continuing will merge and overwrite files with the same name inside.</string>
+    <string name="sftp_overwrite_dir_message">%1$s already exists (including folders). Continuing will overwrite top-level files with the same name and merge folders, overwriting files with the same name inside.</string>
+    <string name="sftp_overwrite_dir_message_multi">%1$d targets already exist (including folders). Continuing will overwrite top-level files with the same name and merge folders, overwriting files with the same name inside.</string>
     <string name="sftp_continue">Continue</string>
     <string name="sftp_transfer_uploading">Uploading: %1$s</string>
     <string name="sftp_transfer_downloading">Downloading: %1$s</string>
     <string name="sftp_transfer_done">Transfer complete: %1$s</string>
     <string name="sftp_transfer_cancelled">Transfer cancelled</string>
+    <string name="sftp_transfer_cancelled_partial">Transfer cancelled; %1$d files completed</string>
     <string name="sftp_transfer_failed">Transfer failed: %1$s</string>
+    <string name="sftp_transfer_failed_partial">Transfer failed: %1$s (%2$d files completed)</string>
     <string name="sftp_leave_title">Transfer in progress</string>
     <string name="sftp_leave_message">Leaving will cancel the current transfer.</string>
     <string name="sftp_leave_confirm">Leave</string>
@@ -495,6 +497,7 @@ Local data is unaffected.</string>
     <string name="editor_loading">Loading…</string>
     <string name="editor_saved">Saved</string>
     <string name="editor_saved_with_new_edits">Saved, but there are newer edits</string>
+    <string name="editor_saved_unverified">Saved, but the file state could not be verified; reopen to confirm</string>
     <string name="editor_save_failed">Save failed: %1$s</string>
     <string name="editor_open_failed">Open failed</string>
     <string name="editor_dirty">Modified</string>

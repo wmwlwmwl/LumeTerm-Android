@@ -69,6 +69,18 @@ class SftpFileManagerLogicTest {
     }
 
     @Test
+    fun distinguishesReplaceFailures() {
+        val rejected = replaceFailure(com.jcraft.jsch.SftpException(4, "Failure"))
+        assertTrue(rejected.message.orEmpty().contains("已保留原文件"), rejected.message)
+        val wrapped = replaceFailure(
+            com.jcraft.jsch.SftpException(4, "java.io.IOException: Pipe closed", java.io.IOException("Pipe closed")),
+        )
+        assertTrue(wrapped.message.orEmpty().contains("替换结果未知"), wrapped.message)
+        val down = replaceFailure(com.jcraft.jsch.SftpException(4, "The channel is not connected."))
+        assertTrue(down.message.orEmpty().contains("替换结果未知"), down.message)
+    }
+
+    @Test
     fun formatsFileSizes() {
         assertEquals("0 B", formatFileSize(0))
         assertEquals("1023 B", formatFileSize(1023))

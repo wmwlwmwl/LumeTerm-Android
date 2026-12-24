@@ -167,7 +167,7 @@ internal fun FileEditorScreen(
                 var conflictDetected = false
                 // 冲突检查与写入放在同一 IO 块，缩小检查后被外部修改的窗口；写入不可取消，避免半截文件
                 val newStamp = withContext(NonCancellable + Dispatchers.IO) {
-                    if (!force) {
+                    if (!force && stamp != null) {
                         val changed = if (target.pane == Pane.Local) {
                             localStamp(File(target.path)) != stamp
                         } else {
@@ -186,7 +186,8 @@ internal fun FileEditorScreen(
                     } else {
                         val r = remote ?: throw IOException("SFTP 未连接")
                         r.writeBytes(target.path, bytes)
-                        r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
+                        // 写入已提交；此后的状态查询失败不能当作保存失败
+                        runCatching { r.stat(target.path) }.getOrNull()?.let { FileStamp(it.size, it.modifiedAt) }
                     }
                 }
                 if (conflictDetected) {
@@ -194,12 +195,13 @@ internal fun FileEditorScreen(
                     conflict = true
                     return@launch
                 }
+                val committedUnverified = newStamp == null
                 stamp = newStamp
                 onSaved()
                 val stillSame = editorRef.value?.text?.toString() == text
                 if (stillSame) {
                     dirty = false
-                    message = context.getString(R.string.editor_saved)
+                    message = context.getString(if (committedUnverified) R.string.editor_saved_unverified else R.string.editor_saved)
                     if (closeAfter) onClose()
                 } else {
                     dirty = true

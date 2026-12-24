@@ -205,7 +205,7 @@ fun writeLocalTextFile(file: File, bytes: ByteArray) {
     try {
         temp.writeBytes(bytes)
         try {
-            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         } catch (e: IOException) {
             throw IOException("无法替换文件，已保留原文件", e)
         }

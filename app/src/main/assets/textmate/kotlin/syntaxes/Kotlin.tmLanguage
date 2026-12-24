@@ -674,6 +674,18 @@
           </dict>
         </array>
       </dict>
+      <key>backtick-identifier</key>
+      <dict>
+        <key>patterns</key>
+        <array>
+          <dict>
+            <key>match</key>
+            <string>`[^`]*`</string>
+            <key>name</key>
+            <string>variable.other.kotlin</string>
+          </dict>
+        </array>
+      </dict>
       <key>literal-char</key>
       <dict>
         <key>patterns</key>
@@ -1151,6 +1163,10 @@
           <dict>
             <key>include</key>
             <string>#builtin-classes</string>
+          </dict>
+          <dict>
+            <key>include</key>
+            <string>#backtick-identifier</string>
           </dict>
           <dict>
             <key>include</key>

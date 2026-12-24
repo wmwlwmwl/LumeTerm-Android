@@ -182,8 +182,10 @@ class SftpRemote(
                     throw IOException("无法保留原文件权限，已取消保存")
                 }
             }
-            runCatching { ch.rename(quoteRemotePath(tempPath), quoteRemotePath(target)) }.getOrElse {
-                throw IOException("服务器不支持原子替换，已保留原文件")
+            try {
+                ch.rename(quoteRemotePath(tempPath), quoteRemotePath(target))
+            } catch (e: Exception) {
+                throw replaceFailure(e)
             }
         } catch (e: Exception) {
             runCatching { ch.rm(quoteRemotePath(tempPath)) }
@@ -226,8 +228,11 @@ class SftpRemote(
                     throw IOException("无法保留原文件权限，已取消上传")
                 }
             }
-            runCatching { ch.rename(quoteRemotePath(tempPath), quoteRemotePath(target)) }.getOrElse {
-                throw IOException("服务器不支持原子替换，已保留原文件")
+            if (cancelled()) throw CancellationException("cancelled")
+            try {
+                ch.rename(quoteRemotePath(tempPath), quoteRemotePath(target))
+            } catch (e: Exception) {
+                throw replaceFailure(e)
             }
         } catch (e: Exception) {
             runCatching { ch.rm(quoteRemotePath(tempPath)) }
@@ -322,6 +327,22 @@ internal fun quoteRemotePath(path: String): String = buildString(path.length) {
     for (c in path) {
         if (c == '\\' || c == '*' || c == '?') append('\\')
         append(c)
+    }
+}
+
+/** 区分服务器明确拒绝 rename（原文件保留）与连接中断（替换结果未知） */
+internal fun replaceFailure(e: Exception): IOException {
+    val unknown = e !is SftpException ||
+        e.cause != null ||
+        e.message.orEmpty().let {
+            it.contains("not connected", ignoreCase = true) ||
+                it.contains("channel is down", ignoreCase = true) ||
+                it.contains("session is down", ignoreCase = true)
+        }
+    return if (unknown) {
+        IOException("替换结果未知：连接中断，请重新连接后核对文件内容", e)
+    } else {
+        IOException("服务器不支持原子替换，已保留原文件", e)
     }
 }
 

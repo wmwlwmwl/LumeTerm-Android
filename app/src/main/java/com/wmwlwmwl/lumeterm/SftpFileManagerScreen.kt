@@ -61,6 +61,7 @@ import androidx.compose.ui.window.Dialog
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -83,6 +84,7 @@ private class TransferProgress {
     val done = AtomicLong(0)
     val total = AtomicLong(0)
     val cancelled = AtomicBoolean(false)
+    val completed = AtomicInteger(0)
 }
 
 @Composable
@@ -318,14 +320,27 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         scope.launch {
             try {
                 block(progress)
-                AppLog.i("SFTP", "transfer done name=$name bytes=${progress.done.get()}")
+                AppLog.i("SFTP", "transfer done name=$name bytes=${progress.done.get()} completed=${progress.completed.get()}")
                 message = context.getString(R.string.sftp_transfer_done, name)
             } catch (e: CancellationException) {
-                if (progress.cancelled.get()) message = context.getString(R.string.sftp_transfer_cancelled)
-                else throw e
+                if (progress.cancelled.get()) {
+                    val completed = progress.completed.get()
+                    message = if (completed > 0) {
+                        context.getString(R.string.sftp_transfer_cancelled_partial, completed)
+                    } else {
+                        context.getString(R.string.sftp_transfer_cancelled)
+                    }
+                } else {
+                    throw e
+                }
             } catch (e: Exception) {
-                AppLog.e("SFTP", "transfer failed name=$name", e)
-                message = context.getString(R.string.sftp_transfer_failed, context.userErrorText(e))
+                AppLog.e("SFTP", "transfer failed name=$name completed=${progress.completed.get()}", e)
+                val completed = progress.completed.get()
+                message = if (completed > 0) {
+                    context.getString(R.string.sftp_transfer_failed_partial, context.userErrorText(e), completed)
+                } else {
+                    context.getString(R.string.sftp_transfer_failed, context.userErrorText(e))
+                }
             } finally {
                 transferRef.set(null)
                 activeTransfer = null
@@ -359,6 +374,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     cancelled = { progress.cancelled.get() },
                     onProgress = { progress.done.set(base + it) },
                 )
+                progress.completed.incrementAndGet()
             }
         }
     }
@@ -372,20 +388,29 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     ) {
         val safeName = requireSafeChildName(name)
         val target = File(dir, safeName)
-        val temp = withContext(Dispatchers.IO) { LocalFileTree.createTempOutput(dir, safeName) }
-        val base = progress.done.get()
+        var temp: File? = null
+        var committed = false
         try {
+            val tempFile = withContext(Dispatchers.IO) {
+                LocalFileTree.createTempOutput(dir, safeName).also { temp = it }
+            }
+            val base = progress.done.get()
             r.downloadFile(
                 remotePath = remoteFull,
-                openOutput = { FileOutputStream(temp, false) },
+                openOutput = { FileOutputStream(tempFile, false) },
                 cancelled = { progress.cancelled.get() },
                 onProgress = { progress.done.set(base + it) },
             )
-            withContext(Dispatchers.IO) { LocalFileTree.commitTemp(temp, target) }
-        } catch (e: Exception) {
-            // 取消或失败都删掉临时文件，避免留下半截文件
-            withContext(NonCancellable + Dispatchers.IO) { temp.delete() }
-            throw e
+            if (progress.cancelled.get()) throw CancellationException("cancelled")
+            withContext(Dispatchers.IO) { LocalFileTree.commitTemp(tempFile, target) }
+            committed = true
+            progress.completed.incrementAndGet()
+        } finally {
+            val created = temp
+            if (!committed && created != null) {
+                // 取消或失败都删掉临时文件，避免留下半截文件
+                withContext(NonCancellable + Dispatchers.IO) { created.delete() }
+            }
         }
     }
 
@@ -446,6 +471,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             cancelled = { progress.cancelled.get() },
                             onProgress = { progress.done.set(base + it) },
                         )
+                        progress.completed.incrementAndGet()
                     }
                 }
             }

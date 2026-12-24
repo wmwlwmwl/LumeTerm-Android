@@ -64,6 +64,26 @@ class LocalFileTreeTest {
     }
 
     @Test
+    fun rejectsSymlinkTargets() {
+        val root = Files.createTempDirectory("lumeterm-local-link").toFile()
+        val outside = Files.createTempDirectory("lumeterm-local-outside").toFile()
+        try {
+            val link = File(root, "link")
+            val created = runCatching { Files.createSymbolicLink(link.toPath(), outside.toPath()) }.isSuccess
+            if (created) {
+                assertFailsWith<Exception> { LocalFileTree.ensureDir(root, "link") }
+                assertFailsWith<Exception> { LocalFileTree.createTempOutput(root, "link") }
+                val temp = File(root, "t.tmp").apply { writeText("x") }
+                assertFailsWith<Exception> { LocalFileTree.commitTemp(temp, link) }
+                assertTrue(temp.exists())
+            }
+        } finally {
+            root.deleteRecursively()
+            outside.deleteRecursively()
+        }
+    }
+
+    @Test
     fun rejectsUnsafeChildNamesAndUsesUniqueTempFiles() {
         val root = Files.createTempDirectory("lumeterm-local-safe").toFile()
         try {

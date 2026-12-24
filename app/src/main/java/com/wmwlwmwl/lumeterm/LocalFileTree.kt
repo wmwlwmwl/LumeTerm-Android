@@ -45,6 +45,7 @@ object LocalFileTree {
     fun ensureDir(dir: File, name: String): File {
         val target = File(dir, requireSafeChildName(name))
         if (target.exists()) {
+            if (Files.isSymbolicLink(target.toPath())) throw IOException("目标文件夹是符号链接，已拒绝写入：$name")
             if (!target.isDirectory) throw IOException("已存在同名文件：$name")
             return target
         }
@@ -76,6 +77,7 @@ object LocalFileTree {
 
     fun createTempOutput(dir: File, name: String): File {
         val target = File(dir, requireSafeChildName(name))
+        if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：$name")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：$name")
         return File.createTempFile(".$name.", ".lumeterm.tmp", dir)
     }
@@ -84,9 +86,10 @@ object LocalFileTree {
         val parent = target.parentFile ?: throw IOException("无法写入该目录")
         requireSafeChildName(target.name)
         if (temp.parentFile?.canonicalFile != parent.canonicalFile) throw IOException("临时文件位置不正确")
+        if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：${target.name}")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")
         try {
-            Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         } catch (e: IOException) {
             temp.delete()
             throw IOException("无法替换文件，已保留原文件", e)
