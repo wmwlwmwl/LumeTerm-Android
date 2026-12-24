@@ -25,6 +25,5 @@
 
 # --- joni（TextMate 正则引擎）：R8 枚举拆箱会破坏 QuantifierNode 静态初始化，高亮线程 NPE 闪退 ---
 -keep class org.joni.** { *; }
--keep class org.jcodings.** { *; }
 -dontwarn org.joni.**
 -dontwarn org.jcodings.**
