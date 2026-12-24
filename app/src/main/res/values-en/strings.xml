@@ -461,6 +461,8 @@ Local data is unaffected.</string>
     <string name="sftp_overwrite_title">Target already exists</string>
     <string name="sftp_overwrite_message">%1$s already exists. Continuing will overwrite files with the same name.</string>
     <string name="sftp_overwrite_message_multi">%1$d targets already exist. Continuing will overwrite them.</string>
+    <string name="sftp_overwrite_dir_message">%1$s already exists (including folders). Continuing will merge and overwrite files with the same name inside.</string>
+    <string name="sftp_overwrite_dir_message_multi">%1$d targets already exist (including folders). Continuing will merge and overwrite files with the same name inside.</string>
     <string name="sftp_continue">Continue</string>
     <string name="sftp_transfer_uploading">Uploading: %1$s</string>
     <string name="sftp_transfer_downloading">Downloading: %1$s</string>
@@ -492,6 +494,7 @@ Local data is unaffected.</string>
     <string name="editor_saving">Saving…</string>
     <string name="editor_loading">Loading…</string>
     <string name="editor_saved">Saved</string>
+    <string name="editor_saved_with_new_edits">Saved, but there are newer edits</string>
     <string name="editor_save_failed">Save failed: %1$s</string>
     <string name="editor_open_failed">Open failed</string>
     <string name="editor_dirty">Modified</string>

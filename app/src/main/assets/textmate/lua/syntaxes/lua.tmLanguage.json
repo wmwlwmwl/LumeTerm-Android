@@ -207,7 +207,8 @@
           "name": "constant.character.escape.lua"
         },
         {
-          "match": "\\\\z[\\n\\t ]*",
+          "begin": "\\\\z",
+          "end": "(?=\\S)",
           "name": "constant.character.escape.lua"
         },
         {

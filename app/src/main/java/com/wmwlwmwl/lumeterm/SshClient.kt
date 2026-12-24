@@ -113,7 +113,7 @@ internal class LocalHostKeyRepository(
         return when (action) {
             HostKeyAction.Cancel -> {
                 rejected.set(true)
-                HostKeyRepository.OK
+                throw HostKeyRejectedException()
             }
             HostKeyAction.AcceptOnce -> HostKeyRepository.OK
             HostKeyAction.AcceptAndSave -> {

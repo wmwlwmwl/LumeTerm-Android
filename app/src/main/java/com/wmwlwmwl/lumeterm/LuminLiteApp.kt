@@ -656,6 +656,7 @@ fun LuminLiteApp(
             onManageQuickCommands = { navigateTo(AppScreen.QuickCommands) },
             onOpenFileManager = { navigateTo(AppScreen.SftpFiles(terminal.connection)) },
             onFontSizeChanged = { size: Int -> terminalFontSize = size },
+            active = screen is AppScreen.Terminal,
             onConnectionReady = { connected, rememberPassword ->
                 if (rememberPassword) {
                     if (connected.credentialId.isNotBlank()) {

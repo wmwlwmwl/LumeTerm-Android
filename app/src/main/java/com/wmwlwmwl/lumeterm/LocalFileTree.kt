@@ -5,6 +5,7 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 data class LocalEntry(
     val path: String,
@@ -32,17 +33,17 @@ object LocalFileTree {
         )
     }
 
-    fun findChild(dir: File, name: String): File? = File(dir, name).takeIf { it.exists() }
+    fun findChild(dir: File, name: String): File? = File(dir, requireSafeChildName(name)).takeIf { it.exists() }
 
     fun mkdir(dir: File, name: String): File {
-        val target = File(dir, name)
+        val target = File(dir, requireSafeChildName(name))
         if (target.exists()) throw IOException("已存在同名文件或文件夹")
         if (!target.mkdir()) throw IOException("创建文件夹失败：$name")
         return target
     }
 
     fun ensureDir(dir: File, name: String): File {
-        val target = File(dir, name)
+        val target = File(dir, requireSafeChildName(name))
         if (target.exists()) {
             if (!target.isDirectory) throw IOException("已存在同名文件：$name")
             return target
@@ -53,7 +54,7 @@ object LocalFileTree {
 
     fun rename(file: File, newName: String): File {
         val parent = file.parentFile ?: throw IOException("无法重命名该目录")
-        val target = File(parent, newName)
+        val target = File(parent, requireSafeChildName(newName))
         if (target.exists()) throw IOException("已存在同名文件或文件夹")
         if (!file.renameTo(target)) throw IOException("重命名失败")
         return target
@@ -74,20 +75,30 @@ object LocalFileTree {
     fun openInput(file: File): InputStream = FileInputStream(file)
 
     fun createTempOutput(dir: File, name: String): File {
-        val target = File(dir, name)
+        val target = File(dir, requireSafeChildName(name))
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：$name")
-        val temp = File(dir, ".$name.lumeterm.tmp")
-        temp.delete()
-        return temp
+        return File.createTempFile(".$name.", ".lumeterm.tmp", dir)
     }
 
     fun commitTemp(temp: File, target: File) {
+        val parent = target.parentFile ?: throw IOException("无法写入该目录")
+        requireSafeChildName(target.name)
+        if (temp.parentFile?.canonicalFile != parent.canonicalFile) throw IOException("临时文件位置不正确")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")
-        if (!temp.renameTo(target)) {
-            temp.copyTo(target, overwrite = true)
+        try {
+            Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        } catch (e: IOException) {
             temp.delete()
+            throw IOException("无法替换文件，已保留原文件", e)
         }
     }
+}
+
+internal fun requireSafeChildName(name: String): String {
+    if (name.isEmpty() || name == "." || name == ".." || name.any { it == '/' || it == '\\' || it == '\u0000' }) {
+        throw IOException("名称不合法：$name")
+    }
+    return name
 }
 
 internal fun sortLocalEntries(entries: List<LocalEntry>): List<LocalEntry> =

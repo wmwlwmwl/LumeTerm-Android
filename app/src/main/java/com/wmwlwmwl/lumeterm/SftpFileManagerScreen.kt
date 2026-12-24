@@ -77,7 +77,7 @@ private data class RenameTarget(val pane: Pane, val id: String, val oldName: Str
 
 private data class DeleteTarget(val pane: Pane, val id: String, val name: String)
 
-private data class OverwritePrompt(val name: String, val count: Int, val proceed: () -> Unit)
+private data class OverwritePrompt(val name: String, val count: Int, val hasDir: Boolean, val proceed: () -> Unit)
 
 private class TransferProgress {
     val done = AtomicLong(0)
@@ -370,8 +370,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         name: String,
         progress: TransferProgress,
     ) {
-        val target = File(dir, name)
-        val temp = withContext(Dispatchers.IO) { LocalFileTree.createTempOutput(dir, name) }
+        val safeName = requireSafeChildName(name)
+        val target = File(dir, safeName)
+        val temp = withContext(Dispatchers.IO) { LocalFileTree.createTempOutput(dir, safeName) }
         val base = progress.done.get()
         try {
             r.downloadFile(
@@ -398,12 +399,13 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         for (child in children) {
             if (progress.cancelled.get()) throw CancellationException("cancelled")
             if (child.isLink) continue
+            val safeName = requireSafeChildName(child.name)
             val childRemote = joinRemotePath(remoteDir, child.name)
             if (child.isDir) {
-                val dir = withContext(Dispatchers.IO) { LocalFileTree.ensureDir(localDir, child.name) }
+                val dir = withContext(Dispatchers.IO) { LocalFileTree.ensureDir(localDir, safeName) }
                 downloadRemoteDir(r, childRemote, dir, progress)
             } else {
-                downloadFileToLocal(r, childRemote, localDir, child.name, progress)
+                downloadFileToLocal(r, childRemote, localDir, safeName, progress)
             }
         }
     }
@@ -449,8 +451,24 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             }
         }
         scope.launch {
-            val existing = targets.filter { (_, path) -> runCatching { r.exists(path) }.getOrDefault(false) }
-            if (existing.isNotEmpty()) pendingOverwrite = OverwritePrompt(existing.first().first.name, existing.size, proceed) else proceed()
+            val existing = try {
+                targets.mapNotNull { (entry, path) -> r.stat(path)?.let { entry to it } }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = context.getString(R.string.sftp_operation_failed, context.userErrorText(e))
+                return@launch
+            }
+            if (existing.isNotEmpty()) {
+                pendingOverwrite = OverwritePrompt(
+                    name = existing.first().first.name,
+                    count = existing.size,
+                    hasDir = existing.any { it.second.isDir },
+                    proceed = proceed,
+                )
+            } else {
+                proceed()
+            }
         }
     }
 
@@ -471,6 +489,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             return
         }
         AppLog.i("SFTP", "downloadSelected count=${entries.size} localPath=$localPath remotePath=$remotePath")
+        val sourceDir = remotePath
         val targetDir = File(localPath)
         val label = entries.joinToString(", ") { it.name }.take(40)
         val proceed = {
@@ -478,21 +497,33 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 progress.total.set(if (entries.any { it.isDir }) 0L else entries.sumOf { it.size })
                 for (entry in entries) {
                     if (progress.cancelled.get()) throw CancellationException("cancelled")
-                    val remoteFull = joinRemotePath(remotePath, entry.name)
+                    val safeName = requireSafeChildName(entry.name)
+                    val remoteFull = joinRemotePath(sourceDir, entry.name)
                     if (entry.isDir) {
-                        val dir = withContext(Dispatchers.IO) { LocalFileTree.ensureDir(targetDir, entry.name) }
+                        val dir = withContext(Dispatchers.IO) { LocalFileTree.ensureDir(targetDir, safeName) }
                         downloadRemoteDir(r, remoteFull, dir, progress)
                     } else {
-                        downloadFileToLocal(r, remoteFull, targetDir, entry.name, progress)
+                        downloadFileToLocal(r, remoteFull, targetDir, safeName, progress)
                     }
                 }
             }
         }
         scope.launch {
             val existing = withContext(Dispatchers.IO) {
-                entries.filter { runCatching { LocalFileTree.findChild(targetDir, it.name) != null }.getOrDefault(false) }
+                entries.mapNotNull { entry ->
+                    runCatching { LocalFileTree.findChild(targetDir, entry.name) }.getOrNull()
+                }
             }
-            if (existing.isNotEmpty()) pendingOverwrite = OverwritePrompt(existing.first().name, existing.size, proceed) else proceed()
+            if (existing.isNotEmpty()) {
+                pendingOverwrite = OverwritePrompt(
+                    name = existing.first().name,
+                    count = existing.size,
+                    hasDir = existing.any { it.isDirectory },
+                    proceed = proceed,
+                )
+            } else {
+                proceed()
+            }
         }
     }
 
@@ -1038,10 +1069,11 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     pendingOverwrite?.let { prompt ->
         ActionConfirmDialog(
             title = stringResource(R.string.sftp_overwrite_title),
-            text = if (prompt.count > 1) {
-                stringResource(R.string.sftp_overwrite_message_multi, prompt.count)
-            } else {
-                stringResource(R.string.sftp_overwrite_message, prompt.name)
+            text = when {
+                prompt.hasDir && prompt.count > 1 -> stringResource(R.string.sftp_overwrite_dir_message_multi, prompt.count)
+                prompt.hasDir -> stringResource(R.string.sftp_overwrite_dir_message, prompt.name)
+                prompt.count > 1 -> stringResource(R.string.sftp_overwrite_message_multi, prompt.count)
+                else -> stringResource(R.string.sftp_overwrite_message, prompt.name)
             },
             confirmLabel = stringResource(R.string.sftp_continue),
             onCancel = { pendingOverwrite = null },

@@ -195,14 +195,14 @@
           </dict>
         </array>
       </dict>
-      <key>comments-inline</key>
+      <key>comment-block</key>
       <dict>
         <key>patterns</key>
         <array>
           <dict>
             <key>begin</key>
             <string>/\*</string>
-            <key>captures</key>
+            <key>beginCaptures</key>
             <dict>
               <key>0</key>
               <dict>
@@ -212,8 +212,33 @@
             </dict>
             <key>end</key>
             <string>\*/</string>
+            <key>endCaptures</key>
+            <dict>
+              <key>0</key>
+              <dict>
+                <key>name</key>
+                <string>punctuation.definition.comment.kotlin</string>
+              </dict>
+            </dict>
             <key>name</key>
             <string>comment.block.kotlin</string>
+            <key>patterns</key>
+            <array>
+              <dict>
+                <key>include</key>
+                <string>#comment-block</string>
+              </dict>
+            </array>
+          </dict>
+        </array>
+      </dict>
+      <key>comments-inline</key>
+      <dict>
+        <key>patterns</key>
+        <array>
+          <dict>
+            <key>include</key>
+            <string>#comment-block</string>
           </dict>
           <dict>
             <key>captures</key>
@@ -649,6 +674,45 @@
           </dict>
         </array>
       </dict>
+      <key>literal-char</key>
+      <dict>
+        <key>patterns</key>
+        <array>
+          <dict>
+            <key>begin</key>
+            <string>'</string>
+            <key>beginCaptures</key>
+            <dict>
+              <key>0</key>
+              <dict>
+                <key>name</key>
+                <string>punctuation.definition.string.begin.kotlin</string>
+              </dict>
+            </dict>
+            <key>end</key>
+            <string>'</string>
+            <key>endCaptures</key>
+            <dict>
+              <key>0</key>
+              <dict>
+                <key>name</key>
+                <string>punctuation.definition.string.end.kotlin</string>
+              </dict>
+            </dict>
+            <key>name</key>
+            <string>string.quoted.single.kotlin</string>
+            <key>patterns</key>
+            <array>
+              <dict>
+                <key>name</key>
+                <string>constant.character.escape.kotlin</string>
+                <key>match</key>
+                <string>\\(x[\da-fA-F]{2}|u[\da-fA-F]{4}|.)</string>
+              </dict>
+            </array>
+          </dict>
+        </array>
+      </dict>
       <key>literal-string</key>
       <dict>
         <key>patterns</key>
@@ -717,7 +781,49 @@
             <array>
               <dict>
                 <key>include</key>
-                <string>#string-content</string>
+                <string>#raw-string-content</string>
+              </dict>
+            </array>
+          </dict>
+        </array>
+      </dict>
+      <key>raw-string-content</key>
+      <dict>
+        <key>patterns</key>
+        <array>
+          <dict>
+            <key>begin</key>
+            <string>(\$)(\{)</string>
+            <key>beginCaptures</key>
+            <dict>
+              <key>1</key>
+              <dict>
+                <key>name</key>
+                <string>punctuation.definition.keyword.kotlin</string>
+              </dict>
+              <key>2</key>
+              <dict>
+                <key>name</key>
+                <string>punctuation.section.block.begin.kotlin</string>
+              </dict>
+            </dict>
+            <key>end</key>
+            <string>\}</string>
+            <key>endCaptures</key>
+            <dict>
+              <key>0</key>
+              <dict>
+                <key>name</key>
+                <string>punctuation.section.block.end.kotlin</string>
+              </dict>
+            </dict>
+            <key>name</key>
+            <string>entity.string.template.element.kotlin</string>
+            <key>patterns</key>
+            <array>
+              <dict>
+                <key>include</key>
+                <string>#code</string>
               </dict>
             </array>
           </dict>
@@ -1049,6 +1155,10 @@
           <dict>
             <key>include</key>
             <string>#literal-raw-string</string>
+          </dict>
+          <dict>
+            <key>include</key>
+            <string>#literal-char</string>
           </dict>
           <dict>
             <key>include</key>

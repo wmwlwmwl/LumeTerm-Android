@@ -47,6 +47,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -61,7 +62,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: String?, quickCommandsRaw: String, onBack: () -> Unit, onManageQuickCommands: () -> Unit = {}, onOpenFileManager: () -> Unit = {}, onFontSizeChanged: (Int) -> Unit = {}, onConnectionReady: (Connection, Boolean) -> Unit = { _, _ -> }) {
+fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: String?, quickCommandsRaw: String, onBack: () -> Unit, onManageQuickCommands: () -> Unit = {}, onOpenFileManager: () -> Unit = {}, onFontSizeChanged: (Int) -> Unit = {}, onConnectionReady: (Connection, Boolean) -> Unit = { _, _ -> }, active: Boolean = true) {
     var sshConn by remember(conn.id) { mutableStateOf(conn) }
     var pendingRememberPassword by remember(conn.id) { mutableStateOf(false) }
     var retryNonce by remember(conn.id) { mutableStateOf(0) }
@@ -84,7 +85,11 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     stateRef.shell = shell
     stateRef.terminal = terminal
     val cachedFontSize = remember { mutableStateOf(store.loadTerminalFontSize()) }
-    DisposableEffect(Unit) {
+    DisposableEffect(active) {
+        if (!active) {
+            activity?.setVolumeKeyFontSizeCallback(null)
+            return@DisposableEffect onDispose {}
+        }
         activity?.setVolumeKeyFontSizeCallback { increase ->
             if (stateRef.shell?.isConnected != true || stateRef.terminal == null) {
                 return@setVolumeKeyFontSizeCallback false
@@ -155,6 +160,13 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     var lastLoggedLocalRows by remember { mutableStateOf(0) }
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    LaunchedEffect(active) {
+        if (!active) {
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }
+    }
     val scope = rememberCoroutineScope()
     // 多行输入的逐行发送协程句柄：新多行输入/退出页面时取消，防陈旧分片后发
     var pacedPasteJob by remember(conn.id) { mutableStateOf<Job?>(null) }
@@ -348,16 +360,19 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         }
     }
     val showKeyboardFromTerminal = {
-        // 连接中/未就绪：点终端是误触，不要弹输入法
-        // 已就绪后意外断开：shellReady 仍为 true，可弹键盘回车重连
-        if (!shellReady || connecting) {
-            AppLog.d("Term", "ignore terminal tap: ready=$shellReady connecting=$connecting")
-        } else {
-            if (System.currentTimeMillis() >= ignoreTerminalTapUntil) {
-                showShortcutBar = !showShortcutBar
+        // 被文件管理等页面覆盖时，隐藏终端不接收输入
+        if (active) {
+            // 连接中/未就绪：点终端是误触，不要弹输入法
+            // 已就绪后意外断开：shellReady 仍为 true，可弹键盘回车重连
+            if (!shellReady || connecting) {
+                AppLog.d("Term", "ignore terminal tap: ready=$shellReady connecting=$connecting")
+            } else {
+                if (System.currentTimeMillis() >= ignoreTerminalTapUntil) {
+                    showShortcutBar = !showShortcutBar
+                }
+                focusRequester.requestFocus()
+                keyboard?.show()
             }
-            focusRequester.requestFocus()
-            keyboard?.show()
         }
     }
     /** 本地尺寸变化 → 通知远端 WINCH（内部防抖，见 SshShellSession.resize）。 */
@@ -738,6 +753,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             )
             BasicTextField(
                 value = keyboardText,
+                enabled = active,
                 onValueChange = { newValue ->
                     val oldText = keyboardText.text
                     // 粘滞 CTRL 亮时不等 IME 组词：拿到单字符立刻转控制符发出（nano ^O/^X 等）

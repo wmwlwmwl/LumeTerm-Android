@@ -15,7 +15,7 @@
           "name": "keyword.other.package.java"
         }
       },
-      "end": "\\s",
+      "end": "(;)",
       "endCaptures": {
         "1": {
           "name": "punctuation.terminator.java"
@@ -59,7 +59,7 @@
           "name": "storage.modifier.java"
         }
       },
-      "end": "\\s",
+      "end": "(;)",
       "endCaptures": {
         "1": {
           "name": "punctuation.terminator.java"

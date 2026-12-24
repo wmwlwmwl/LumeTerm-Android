@@ -53,9 +53,19 @@ class SftpFileManagerLogicTest {
     @Test
     fun sanitizesRemoteChildNames() {
         assertEquals("a_b", sanitizeRemoteChildName("a/b"))
+        assertEquals("a_b", sanitizeRemoteChildName("a\\b"))
         assertEquals("file", sanitizeRemoteChildName(""))
         assertEquals("file", sanitizeRemoteChildName("   "))
+        assertEquals("file", sanitizeRemoteChildName("."))
+        assertEquals("file", sanitizeRemoteChildName(".."))
         assertEquals("正常名字.txt", sanitizeRemoteChildName("正常名字.txt"))
+    }
+
+    @Test
+    fun quotesLiteralRemotePathsForJsch() {
+        assertEquals("/home/a.txt", quoteRemotePath("/home/a.txt"))
+        assertEquals("/home/a\\*b\\?c", quoteRemotePath("/home/a*b?c"))
+        assertEquals("/home/a\\\\b", quoteRemotePath("/home/a\\b"))
     }
 
     @Test

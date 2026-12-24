@@ -2,6 +2,7 @@ package com.wmwlwmwl.lumeterm
 
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.Session
+import com.jcraft.jsch.SftpException
 import com.jcraft.jsch.SftpProgressMonitor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -29,7 +30,7 @@ data class RemoteEntry(
     val permissions: Int,
 )
 
-data class RemoteStat(val size: Long, val modifiedAt: Long)
+data class RemoteStat(val size: Long, val modifiedAt: Long, val isDir: Boolean = false)
 
 class SftpRemote(
     private val store: LocalStore,
@@ -40,16 +41,19 @@ class SftpRemote(
     private var session: Session? = null
     private var channel: ChannelSftp? = null
     private val mutex = Mutex()
+    private val lifecycleLock = Any()
     private val closed = AtomicBoolean(false)
 
     private fun text(id: Int, vararg args: Any): String = resolveText(id, args)
 
     suspend fun connect(): String = withContext(Dispatchers.IO) {
-        if (closed.get()) throw IllegalStateException(text(R.string.sftp_not_connected))
-        runCatching { channel?.disconnect() }
-        runCatching { session?.disconnect() }
-        channel = null
-        session = null
+        synchronized(lifecycleLock) {
+            if (closed.get()) throw IllegalStateException(text(R.string.sftp_not_connected))
+            runCatching { channel?.disconnect() }
+            runCatching { session?.disconnect() }
+            channel = null
+            session = null
+        }
         var created: Session? = null
         val s = try {
             connectSshSession(store, conn, confirmHostKey, resolveText, onSessionCreated = { created = it })
@@ -62,19 +66,34 @@ class SftpRemote(
             runCatching { s.disconnect() }
             throw IllegalStateException(text(R.string.sftp_not_connected))
         }
-        try {
-            val ch = s.openChannel("sftp") as ChannelSftp
-            ch.connect(15000)
+        val ch = try {
+            val opened = s.openChannel("sftp") as ChannelSftp
+            opened.connect(15000)
+            opened
+        } catch (t: Throwable) {
+            runCatching { s.disconnect() }
+            throw t
+        }
+        synchronized(lifecycleLock) {
+            if (closed.get()) {
+                runCatching { ch.disconnect() }
+                runCatching { s.disconnect() }
+                throw IllegalStateException(text(R.string.sftp_not_connected))
+            }
             session = s
             channel = ch
+        }
+        try {
             val initial = conn.fileManagerInitPath.trim()
             if (initial.isNotEmpty()) runCatching { ch.cd(initial) }
             ch.pwd()
         } catch (t: Throwable) {
-            runCatching { session?.disconnect() }
+            synchronized(lifecycleLock) {
+                if (channel === ch) channel = null
+                if (session === s) session = null
+            }
+            runCatching { ch.disconnect() }
             runCatching { s.disconnect() }
-            session = null
-            channel = null
             throw t
         }
     }
@@ -91,14 +110,14 @@ class SftpRemote(
 
     suspend fun list(path: String): List<RemoteEntry> = withChannel { ch ->
         @Suppress("UNCHECKED_CAST")
-        val raw = ch.ls(path) as Vector<ChannelSftp.LsEntry>
+        val raw = ch.ls(quoteRemotePath(path)) as Vector<ChannelSftp.LsEntry>
         raw.asSequence()
             .filter { it.filename != "." && it.filename != ".." }
             .map { entry ->
                 val attrs = entry.attrs
                 val link = attrs.isLink
                 val dir = if (link) {
-                    runCatching { ch.stat(joinRemotePath(path, entry.filename)).isDir }.getOrDefault(false)
+                    runCatching { ch.stat(quoteRemotePath(joinRemotePath(path, entry.filename))).isDir }.getOrDefault(false)
                 } else {
                     attrs.isDir
                 }
@@ -116,15 +135,20 @@ class SftpRemote(
     }
 
     suspend fun exists(path: String): Boolean = withChannel { ch ->
-        runCatching { ch.lstat(path) }.isSuccess
+        runCatching { ch.lstat(quoteRemotePath(path)) }.isSuccess
     }
 
     suspend fun stat(path: String): RemoteStat? = withChannel { ch ->
-        runCatching { ch.stat(path) }.getOrNull()?.let { RemoteStat(it.size, it.mTime.toLong() * 1000L) }
+        try {
+            val attrs = ch.stat(quoteRemotePath(path))
+            RemoteStat(attrs.size, attrs.mTime.toLong() * 1000L, attrs.isDir)
+        } catch (e: SftpException) {
+            if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) null else throw e
+        }
     }
 
     suspend fun readBytes(path: String, maxBytes: Long): ByteArray = withChannel { ch ->
-        val attrs = ch.stat(path)
+        val attrs = ch.stat(quoteRemotePath(path))
         if (attrs.size > maxBytes) {
             throw FileTooLargeException("文件过大（${formatFileSize(attrs.size)}），暂不支持编辑")
         }
@@ -148,17 +172,21 @@ class SftpRemote(
     suspend fun writeBytes(path: String, bytes: ByteArray) = withChannel { ch ->
         // 符号链接编辑：写到真实目标，避免 rename 把链接本身替换成普通文件
         val target = runCatching { ch.realpath(path) }.getOrDefault(path)
+        val originalPerms = runCatching { ch.stat(quoteRemotePath(target)).permissions }.getOrNull()
         val tempPath = "$target.lumeterm.${System.nanoTime()}.tmp"
         val monitor = progressMonitor({ false }) {}
         try {
-            ch.put(ByteArrayInputStream(bytes), tempPath, monitor, ChannelSftp.OVERWRITE)
-            val renamed = runCatching { ch.rename(tempPath, target) }.isSuccess
-            if (!renamed) {
-                ch.put(ByteArrayInputStream(bytes), target, monitor, ChannelSftp.OVERWRITE)
-                runCatching { ch.rm(tempPath) }
+            ch.put(ByteArrayInputStream(bytes), quoteRemotePath(tempPath), monitor, ChannelSftp.OVERWRITE)
+            if (originalPerms != null) {
+                runCatching { ch.chmod(originalPerms, quoteRemotePath(tempPath)) }.getOrElse {
+                    throw IOException("无法保留原文件权限，已取消保存")
+                }
+            }
+            runCatching { ch.rename(quoteRemotePath(tempPath), quoteRemotePath(target)) }.getOrElse {
+                throw IOException("服务器不支持原子替换，已保留原文件")
             }
         } catch (e: Exception) {
-            runCatching { ch.rm(tempPath) }
+            runCatching { ch.rm(quoteRemotePath(tempPath)) }
             throw e
         }
     }
@@ -167,7 +195,9 @@ class SftpRemote(
 
     suspend fun mkdirs(path: String) = withChannel { ch -> ensureRemoteDirs(ch, path) }
 
-    suspend fun rename(oldPath: String, newPath: String) = withChannel { ch -> ch.rename(oldPath, newPath) }
+    suspend fun rename(oldPath: String, newPath: String) = withChannel { ch ->
+        ch.rename(quoteRemotePath(oldPath), quoteRemotePath(newPath))
+    }
 
     suspend fun delete(path: String) = withChannel { ch ->
         if (path.isBlank() || path == "/") throw IllegalArgumentException("不能删除根目录")
@@ -181,14 +211,28 @@ class SftpRemote(
         cancelled: () -> Boolean,
         onProgress: (Long) -> Unit,
     ) = withChannel { ch ->
-        openInput().use { input ->
-            val monitor = progressMonitor(cancelled, onProgress)
-            try {
-                ch.put(input, remotePath, monitor, ChannelSftp.OVERWRITE)
-            } catch (e: Exception) {
-                if (cancelled()) throw CancellationException("cancelled")
-                throw e
+        if (cancelled()) throw CancellationException("cancelled")
+        val target = runCatching { ch.realpath(remotePath) }.getOrDefault(remotePath)
+        val originalPerms = runCatching { ch.stat(quoteRemotePath(target)).permissions }.getOrNull()
+        val tempPath = "$target.lumeterm.${System.nanoTime()}.tmp"
+        val monitor = progressMonitor(cancelled, onProgress)
+        try {
+            openInput().use { input ->
+                ch.put(input, quoteRemotePath(tempPath), monitor, ChannelSftp.OVERWRITE)
             }
+            if (cancelled()) throw CancellationException("cancelled")
+            if (originalPerms != null) {
+                runCatching { ch.chmod(originalPerms, quoteRemotePath(tempPath)) }.getOrElse {
+                    throw IOException("无法保留原文件权限，已取消上传")
+                }
+            }
+            runCatching { ch.rename(quoteRemotePath(tempPath), quoteRemotePath(target)) }.getOrElse {
+                throw IOException("服务器不支持原子替换，已保留原文件")
+            }
+        } catch (e: Exception) {
+            runCatching { ch.rm(quoteRemotePath(tempPath)) }
+            if (cancelled()) throw CancellationException("cancelled")
+            throw e
         }
     }
 
@@ -198,10 +242,12 @@ class SftpRemote(
         cancelled: () -> Boolean,
         onProgress: (Long) -> Unit,
     ) = withChannel { ch ->
+        if (cancelled()) throw CancellationException("cancelled")
         openOutput().use { output ->
             val monitor = progressMonitor(cancelled, onProgress)
             try {
                 ch.get(remotePath, output, monitor)
+                if (cancelled()) throw CancellationException("cancelled")
             } catch (e: Exception) {
                 if (cancelled()) throw CancellationException("cancelled")
                 throw e
@@ -210,11 +256,17 @@ class SftpRemote(
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        runCatching { channel?.disconnect() }
-        runCatching { session?.disconnect() }
-        channel = null
-        session = null
+        val ch: ChannelSftp?
+        val s: Session?
+        synchronized(lifecycleLock) {
+            if (!closed.compareAndSet(false, true)) return
+            ch = channel
+            s = session
+            channel = null
+            session = null
+        }
+        runCatching { ch?.disconnect() }
+        runCatching { s?.disconnect() }
     }
 
     private fun ensureRemoteDirs(ch: ChannelSftp, path: String) {
@@ -222,25 +274,25 @@ class SftpRemote(
         var current = ""
         for (part in parts) {
             current += "/$part"
-            val exists = runCatching { ch.stat(current).isDir }.getOrDefault(false)
+            val exists = runCatching { ch.stat(quoteRemotePath(current)).isDir }.getOrDefault(false)
             if (!exists) ch.mkdir(current)
         }
     }
 
     private fun deleteRecursive(ch: ChannelSftp, path: String) {
-        val attrs = ch.lstat(path)
+        val attrs = ch.lstat(quoteRemotePath(path))
         when {
-            attrs.isLink -> ch.rm(path)
+            attrs.isLink -> ch.rm(quoteRemotePath(path))
             attrs.isDir -> {
                 @Suppress("UNCHECKED_CAST")
-                val children = ch.ls(path) as Vector<ChannelSftp.LsEntry>
+                val children = ch.ls(quoteRemotePath(path)) as Vector<ChannelSftp.LsEntry>
                 for (entry in children) {
                     if (entry.filename == "." || entry.filename == "..") continue
                     deleteRecursive(ch, joinRemotePath(path, entry.filename))
                 }
-                ch.rmdir(path)
+                ch.rmdir(quoteRemotePath(path))
             }
-            else -> ch.rm(path)
+            else -> ch.rm(quoteRemotePath(path))
         }
     }
 
@@ -265,6 +317,14 @@ internal fun joinRemotePath(dir: String, name: String): String {
     return dir.trimEnd('/') + "/" + name
 }
 
+/** JSch 的 ls/stat/lstat/rename/rm/rmdir/chmod/put 会把路径当通配符并去掉反斜杠转义，字面路径需先转义 */
+internal fun quoteRemotePath(path: String): String = buildString(path.length) {
+    for (c in path) {
+        if (c == '\\' || c == '*' || c == '?') append('\\')
+        append(c)
+    }
+}
+
 internal fun parentRemotePath(path: String): String {
     val trimmed = path.trimEnd('/')
     if (trimmed.isEmpty() || trimmed == "/") return "/"
@@ -279,8 +339,10 @@ internal fun sortRemoteEntries(entries: List<RemoteEntry>): List<RemoteEntry> =
             .thenBy { it.name },
     )
 
-internal fun sanitizeRemoteChildName(name: String): String =
-    name.replace('/', '_').ifBlank { "file" }
+internal fun sanitizeRemoteChildName(name: String): String {
+    val cleaned = name.replace('/', '_').replace('\\', '_').replace("\u0000", "")
+    return if (cleaned.isBlank() || cleaned == "." || cleaned == "..") "file" else cleaned
+}
 
 internal fun formatFileSize(bytes: Long): String {
     if (bytes < 1024) return "$bytes B"

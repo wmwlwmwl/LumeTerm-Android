@@ -462,6 +462,8 @@
     <string name="sftp_overwrite_title">目标已存在</string>
     <string name="sftp_overwrite_message">%1$s 已存在，继续将覆盖同名文件。</string>
     <string name="sftp_overwrite_message_multi">有 %1$d 项同名目标已存在，继续将覆盖它们。</string>
+    <string name="sftp_overwrite_dir_message">%1$s 已存在（含文件夹），继续将合并并覆盖其中的同名文件。</string>
+    <string name="sftp_overwrite_dir_message_multi">有 %1$d 项同名目标已存在（含文件夹），继续将合并并覆盖其中的同名文件。</string>
     <string name="sftp_continue">继续</string>
     <string name="sftp_transfer_uploading">上传中：%1$s</string>
     <string name="sftp_transfer_downloading">下载中：%1$s</string>
@@ -493,6 +495,7 @@
     <string name="editor_saving">保存中…</string>
     <string name="editor_loading">加载中…</string>
     <string name="editor_saved">已保存</string>
+    <string name="editor_saved_with_new_edits">已保存，但保存期间有新修改</string>
     <string name="editor_save_failed">保存失败：%1$s</string>
     <string name="editor_open_failed">打开失败</string>
     <string name="editor_dirty">已修改</string>

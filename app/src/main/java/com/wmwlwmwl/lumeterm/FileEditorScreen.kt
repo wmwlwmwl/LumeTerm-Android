@@ -101,8 +101,19 @@ internal fun FileEditorScreen(
                 newStamp = result.second
             } else {
                 val r = remote ?: throw IOException("SFTP 未连接")
-                bytes = r.readBytes(target.path, MAX_EDIT_BYTES.toLong())
-                newStamp = r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
+                var loaded: Pair<ByteArray, FileStamp?>? = null
+                for (attempt in 0 until 2) {
+                    val before = r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
+                    val data = r.readBytes(target.path, MAX_EDIT_BYTES.toLong())
+                    val after = r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
+                    if (before != null && before == after) {
+                        loaded = data to after
+                        break
+                    }
+                }
+                val result = loaded ?: throw IOException("文件在读取过程中被修改，请重试")
+                bytes = result.first
+                newStamp = result.second
             }
             val d = withContext(Dispatchers.IO) { decodeText(bytes) }
             decoded = d
@@ -143,14 +154,6 @@ internal fun FileEditorScreen(
         onDispose { receipt?.unsubscribe() }
     }
 
-    DisposableEffect(target) {
-        onDispose {
-            val editor = editorRef.value ?: return@onDispose
-            (editor.colorScheme as? TextMateColorScheme)?.detachEditor(editor)
-            editor.release()
-        }
-    }
-
     fun save(force: Boolean = false, closeAfter: Boolean = false) {
         val d = decoded ?: return
         val editor = editorRef.value ?: return
@@ -161,25 +164,21 @@ internal fun FileEditorScreen(
         scope.launch {
             try {
                 val bytes = withContext(Dispatchers.IO) { encodeText(text, d.charset, d.lineEnding, d.bom) }
-                if (!force) {
-                    val changed = withContext(Dispatchers.IO) {
-                        if (target.pane == Pane.Local) {
-                            val current = localStamp(File(target.path))
-                            current != null && current != stamp
+                var conflictDetected = false
+                // 冲突检查与写入放在同一 IO 块，缩小检查后被外部修改的窗口；写入不可取消，避免半截文件
+                val newStamp = withContext(NonCancellable + Dispatchers.IO) {
+                    if (!force) {
+                        val changed = if (target.pane == Pane.Local) {
+                            localStamp(File(target.path)) != stamp
                         } else {
                             val current = remote?.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
-                            current != null && current != stamp
+                            current != stamp
+                        }
+                        if (changed) {
+                            conflictDetected = true
+                            return@withContext null
                         }
                     }
-                    if (changed) {
-                        closeAfterSave = closeAfter
-                        conflict = true
-                        saving = false
-                        return@launch
-                    }
-                }
-                // 写入不可取消：返回键已拦截，但页面被销毁时也要把文件写完，避免半截文件
-                val newStamp = withContext(NonCancellable + Dispatchers.IO) {
                     if (target.pane == Pane.Local) {
                         val file = File(target.path)
                         writeLocalTextFile(file, bytes)
@@ -190,11 +189,22 @@ internal fun FileEditorScreen(
                         r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
                     }
                 }
+                if (conflictDetected) {
+                    closeAfterSave = closeAfter
+                    conflict = true
+                    return@launch
+                }
                 stamp = newStamp
-                dirty = false
-                message = context.getString(R.string.editor_saved)
                 onSaved()
-                if (closeAfter) onClose()
+                val stillSame = editorRef.value?.text?.toString() == text
+                if (stillSame) {
+                    dirty = false
+                    message = context.getString(R.string.editor_saved)
+                    if (closeAfter) onClose()
+                } else {
+                    dirty = true
+                    message = context.getString(R.string.editor_saved_with_new_edits)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -316,6 +326,11 @@ internal fun FileEditorScreen(
                             language?.let { setEditorLanguage(it) }
                             editorRef.value = this
                         }
+                    },
+                    onRelease = { editor ->
+                        if (editorRef.value === editor) editorRef.value = null
+                        (editor.colorScheme as? TextMateColorScheme)?.detachEditor(editor)
+                        editor.release()
                     },
                     update = { editor ->
                         editorRef.value = editor

@@ -8,6 +8,8 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 const val MAX_EDIT_BYTES = 2 * 1024 * 1024
 
@@ -185,11 +187,13 @@ fun readLocalTextFile(file: File): Pair<ByteArray, FileStamp> {
     if (file.length() > MAX_EDIT_BYTES) {
         throw FileTooLargeException("文件过大（${formatFileSize(file.length())}），暂不支持编辑")
     }
+    val before = FileStamp(file.length(), file.lastModified())
     val bytes = file.readBytes()
     if (bytes.size > MAX_EDIT_BYTES) {
         throw FileTooLargeException("文件过大（${formatFileSize(bytes.size.toLong())}），暂不支持编辑")
     }
-    return bytes to FileStamp(bytes.size.toLong(), file.lastModified())
+    if (localStamp(file) != before) throw IOException("文件在读取过程中被修改，请重试")
+    return bytes to before
 }
 
 fun localStamp(file: File): FileStamp? =
@@ -197,12 +201,13 @@ fun localStamp(file: File): FileStamp? =
 
 fun writeLocalTextFile(file: File, bytes: ByteArray) {
     val parent = file.parentFile ?: throw IOException("无法写入该目录")
-    val temp = File(parent, ".${file.name}.lumeterm.tmp")
+    val temp = File.createTempFile(".${file.name}.", ".lumeterm.tmp", parent)
     try {
         temp.writeBytes(bytes)
-        if (!temp.renameTo(file)) {
-            file.writeBytes(bytes)
-            temp.delete()
+        try {
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        } catch (e: IOException) {
+            throw IOException("无法替换文件，已保留原文件", e)
         }
     } catch (e: Exception) {
         temp.delete()

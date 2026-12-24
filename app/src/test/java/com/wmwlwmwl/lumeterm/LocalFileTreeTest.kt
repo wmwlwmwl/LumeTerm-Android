@@ -62,4 +62,35 @@ class LocalFileTreeTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun rejectsUnsafeChildNamesAndUsesUniqueTempFiles() {
+        val root = Files.createTempDirectory("lumeterm-local-safe").toFile()
+        try {
+            for (bad in listOf("", ".", "..", "a/b", "a\\b", "a\u0000b")) {
+                assertFailsWith<Exception> { LocalFileTree.mkdir(root, bad) }
+                assertFailsWith<Exception> { LocalFileTree.ensureDir(root, bad) }
+                assertFailsWith<Exception> { LocalFileTree.findChild(root, bad) }
+                assertFailsWith<Exception> { LocalFileTree.createTempOutput(root, bad) }
+            }
+            val file = File(root, "a.txt").apply { writeText("x") }
+            assertFailsWith<Exception> { LocalFileTree.rename(file, "../escape.txt") }
+            assertTrue(file.exists())
+
+            val first = LocalFileTree.createTempOutput(root, "a.txt")
+            val second = LocalFileTree.createTempOutput(root, "a.txt")
+            assertTrue(first != second)
+            first.writeText("1")
+            second.writeText("2")
+            LocalFileTree.commitTemp(first, file)
+            assertEquals("1", file.readText())
+            assertTrue(second.exists())
+            LocalFileTree.commitTemp(second, file)
+            assertEquals("2", file.readText())
+            assertFalse(first.exists())
+            assertFalse(second.exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }
