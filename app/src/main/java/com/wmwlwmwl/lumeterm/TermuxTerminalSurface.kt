@@ -208,6 +208,14 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         enqueue(data)
     }
 
+    /**
+     * 主线程：立即写入模拟器（未初始化时进 pending）。历史补放走这里，
+     * 保证随后的清屏/复制/导出看到完整缓冲，不因队列未消费而丢内容或重显。
+     */
+    fun appendImmediate(batch: List<ByteArray>) {
+        writeBatch(batch)
+    }
+
     /** 读线程侧：攒批直到主线程取走。只在队列由空变非空时 post 一次，避免每 32KB 一块刷爆主线程。 */
     private val inbound = ArrayDeque<ByteArray>()
     private val inboundLock = Any()
@@ -220,10 +228,14 @@ class TermuxTerminalSurface(context: Context) : View(context) {
             out
         }
         if (batch.isEmpty()) return@Runnable
+        writeBatch(batch)
+    }
+
+    private fun writeBatch(batch: List<ByteArray>) {
         val current = emulator
         if (current == null) {
             pending.addAll(batch)
-            return@Runnable
+            return
         }
         for (data in batch) {
             current.append(data, data.size)

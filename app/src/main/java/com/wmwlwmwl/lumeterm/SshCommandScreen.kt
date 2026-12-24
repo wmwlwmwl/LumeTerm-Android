@@ -181,18 +181,16 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     }
     // reader 线程与主线程都会碰 history，必须串行
     val liveTerminal = remember(conn.id) { java.util.concurrent.atomic.AtomicReference<TermuxTerminalSurface?>(null) }
-    fun addOutput(bytes: ByteArray) {
-        synchronized(outputHistory) {
-            outputHistory.add(bytes)
-            trimOutputHistoryLocked()
-        }
-    }
     /** 实时输出：与历史补放共用 outputHistory 锁，保证旧前缀先入模拟器、每块只写一次 */
     fun addLiveOutput(bytes: ByteArray) {
         synchronized(outputHistory) {
             outputHistory.add(bytes)
-            trimOutputHistoryLocked()
-            liveTerminal.get()?.append(bytes)
+            val target = liveTerminal.get()
+            if (target != null) {
+                // 只有已交给终端的块才能按上限裁剪；注册前到达的是待补放输出，裁剪会丢前缀
+                trimOutputHistoryLocked()
+                target.append(bytes)
+            }
         }
     }
     fun outputHistoryBytes(): Int = synchronized(outputHistory) { outputHistory.sumOf { it.size } }
@@ -585,7 +583,6 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                 // 历史整体换成后台 transcript，必须重新补放
                 liveTerminal.set(null)
                 backgroundEntry.transcript.forEach { outputHistory.add(it) }
-                trimOutputHistoryLocked()
             }
             backgroundEntry.shell.setOnOutput { bytes, _ -> addLiveOutput(bytes) }
             shell = backgroundEntry.shell
@@ -701,12 +698,14 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         stateRef.terminal = view
         if (!shellReady) return@LaunchedEffect
         // 同一把锁内：liveTerminal 已指向该 view 说明它已补放过历史（重连复用同一 view），
-        // 否则先补放完整历史前缀再置位，之后到达的块只走 liveTerminal 一次
+        // 否则同步写入模拟器（保证清屏/复制/导出立即包含恢复内容），裁剪已交付部分后再置位
         synchronized(outputHistory) {
             if (liveTerminal.get() !== view) {
-                outputHistory.forEach { view.append(it) }
+                val chunkCount = outputHistory.size
+                view.appendImmediate(outputHistory)
+                trimOutputHistoryLocked()
                 liveTerminal.set(view)
-                AppLog.i("Term", "flush history chunks=${outputHistory.size}")
+                AppLog.i("Term", "flush history chunks=$chunkCount")
             }
         }
     }
