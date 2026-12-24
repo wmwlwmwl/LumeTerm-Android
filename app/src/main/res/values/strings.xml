@@ -492,6 +492,7 @@
     <string name="sftp_select_all">全选</string>
     <string name="sftp_clear_selection">取消选择</string>
     <string name="sftp_select_hint">点选文件后底部按钮可用，长按可多选</string>
+    <string name="sftp_symlink_dir_unsupported">不支持进入符号链接目录</string>
     <string name="sftp_edit">编辑</string>
     <string name="editor_save">保存</string>
     <string name="editor_saving">保存中…</string>
@@ -507,6 +508,7 @@
     <string name="editor_discard">放弃</string>
     <string name="editor_conflict_title">文件已被修改</string>
     <string name="editor_conflict_message">文件在打开后已被其他程序修改，是否覆盖？</string>
+    <string name="editor_conflict_unverified_message">上次保存已提交，但无法确认文件当前状态。重新加载可核对内容，或选择覆盖。</string>
     <string name="editor_reload">重新加载</string>
     <string name="editor_overwrite">覆盖</string>
     <string name="license_third_party">第三方组件：Sora Editor（LGPL-2.1，https://github.com/Rosemoe/sora-editor）；语法高亮语法文件来自 Sora Editor 示例与 VS Code（MIT）；JSch、Bouncy Castle、Termux terminal-emulator 等仍从其各自许可证。</string>

@@ -78,6 +78,8 @@ class SftpFileManagerLogicTest {
         assertTrue(wrapped.message.orEmpty().contains("替换结果未知"), wrapped.message)
         val down = replaceFailure(com.jcraft.jsch.SftpException(4, "The channel is not connected."))
         assertTrue(down.message.orEmpty().contains("替换结果未知"), down.message)
+        val empty = replaceFailure(com.jcraft.jsch.SftpException(4, ""))
+        assertTrue(empty.message.orEmpty().contains("替换结果未知"), empty.message)
     }
 
     @Test

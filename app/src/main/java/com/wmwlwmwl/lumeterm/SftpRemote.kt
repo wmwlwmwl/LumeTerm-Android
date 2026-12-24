@@ -30,7 +30,10 @@ data class RemoteEntry(
     val permissions: Int,
 )
 
-data class RemoteStat(val size: Long, val modifiedAt: Long, val isDir: Boolean = false)
+data class RemoteStat(val size: Long, val modifiedAt: Long, val isDir: Boolean = false, val isLink: Boolean = false)
+
+private const val DEFAULT_FILE_PERMS = 0x1A4 // 0644
+private const val TEMP_FILE_PERMS = 0x180 // 0600
 
 class SftpRemote(
     private val store: LocalStore,
@@ -147,12 +150,16 @@ class SftpRemote(
         }
     }
 
+    suspend fun lstat(path: String): RemoteStat? = withChannel { ch ->
+        lstatOrNull(ch, path)?.let { RemoteStat(it.size, it.mTime.toLong() * 1000L, it.isDir, it.isLink) }
+    }
+
     suspend fun readBytes(path: String, maxBytes: Long): ByteArray = withChannel { ch ->
         val attrs = ch.stat(quoteRemotePath(path))
         if (attrs.size > maxBytes) {
             throw FileTooLargeException("文件过大（${formatFileSize(attrs.size)}），暂不支持编辑")
         }
-        ch.get(path).use { input ->
+        ch.get(quoteRemotePath(path)).use { input ->
             val out = ByteArrayOutputStream()
             val buffer = ByteArray(32 * 1024)
             var total = 0L
@@ -172,16 +179,13 @@ class SftpRemote(
     suspend fun writeBytes(path: String, bytes: ByteArray) = withChannel { ch ->
         // 符号链接编辑：写到真实目标，避免 rename 把链接本身替换成普通文件
         val target = runCatching { ch.realpath(path) }.getOrDefault(path)
-        val originalPerms = runCatching { ch.stat(quoteRemotePath(target)).permissions }.getOrNull()
+        val finalPerms = lstatOrNull(ch, target)?.permissions ?: DEFAULT_FILE_PERMS
         val tempPath = "$target.lumeterm.${System.nanoTime()}.tmp"
         val monitor = progressMonitor({ false }) {}
         try {
+            createRestrictedTemp(ch, tempPath, monitor)
             ch.put(ByteArrayInputStream(bytes), quoteRemotePath(tempPath), monitor, ChannelSftp.OVERWRITE)
-            if (originalPerms != null) {
-                runCatching { ch.chmod(originalPerms, quoteRemotePath(tempPath)) }.getOrElse {
-                    throw IOException("无法保留原文件权限，已取消保存")
-                }
-            }
+            chmodOrFail(ch, tempPath, finalPerms, "无法保留原文件权限，已取消保存")
             try {
                 ch.rename(quoteRemotePath(tempPath), quoteRemotePath(target))
             } catch (e: Exception) {
@@ -214,23 +218,23 @@ class SftpRemote(
         onProgress: (Long) -> Unit,
     ) = withChannel { ch ->
         if (cancelled()) throw CancellationException("cancelled")
-        val target = runCatching { ch.realpath(remotePath) }.getOrDefault(remotePath)
-        val originalPerms = runCatching { ch.stat(quoteRemotePath(target)).permissions }.getOrNull()
-        val tempPath = "$target.lumeterm.${System.nanoTime()}.tmp"
+        // 不跟随符号链接：上传覆盖同名链接时替换链接本身，不写到链接指向的位置
+        val existing = lstatOrNull(ch, remotePath)
+        if (existing?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：${remotePath.substringAfterLast('/')}")
+        val finalPerms = existing?.permissions ?: DEFAULT_FILE_PERMS
+        val tempPath = "$remotePath.lumeterm.${System.nanoTime()}.tmp"
         val monitor = progressMonitor(cancelled, onProgress)
         try {
+            createRestrictedTemp(ch, tempPath, monitor)
+            if (cancelled()) throw CancellationException("cancelled")
             openInput().use { input ->
                 ch.put(input, quoteRemotePath(tempPath), monitor, ChannelSftp.OVERWRITE)
             }
             if (cancelled()) throw CancellationException("cancelled")
-            if (originalPerms != null) {
-                runCatching { ch.chmod(originalPerms, quoteRemotePath(tempPath)) }.getOrElse {
-                    throw IOException("无法保留原文件权限，已取消上传")
-                }
-            }
+            chmodOrFail(ch, tempPath, finalPerms, "无法保留原文件权限，已取消上传")
             if (cancelled()) throw CancellationException("cancelled")
             try {
-                ch.rename(quoteRemotePath(tempPath), quoteRemotePath(target))
+                ch.rename(quoteRemotePath(tempPath), quoteRemotePath(remotePath))
             } catch (e: Exception) {
                 throw replaceFailure(e)
             }
@@ -251,7 +255,7 @@ class SftpRemote(
         openOutput().use { output ->
             val monitor = progressMonitor(cancelled, onProgress)
             try {
-                ch.get(remotePath, output, monitor)
+                ch.get(quoteRemotePath(remotePath), output, monitor)
                 if (cancelled()) throw CancellationException("cancelled")
             } catch (e: Exception) {
                 if (cancelled()) throw CancellationException("cancelled")
@@ -274,13 +278,37 @@ class SftpRemote(
         runCatching { s?.disconnect() }
     }
 
+    private fun lstatOrNull(ch: ChannelSftp, path: String): com.jcraft.jsch.SftpATTRS? = try {
+        ch.lstat(quoteRemotePath(path))
+    } catch (e: SftpException) {
+        if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) null else throw e
+    }
+
+    /** 先以 0600 创建空临时文件再写入内容，避免服务器默认权限过宽时内容被其他用户读取 */
+    private fun createRestrictedTemp(ch: ChannelSftp, tempPath: String, monitor: SftpProgressMonitor) {
+        ch.put(ByteArrayInputStream(ByteArray(0)), quoteRemotePath(tempPath), monitor, ChannelSftp.OVERWRITE)
+        chmodOrFail(ch, tempPath, TEMP_FILE_PERMS, "无法设置临时文件权限，已取消操作")
+    }
+
+    private fun chmodOrFail(ch: ChannelSftp, path: String, perms: Int, message: String) {
+        try {
+            ch.chmod(perms, quoteRemotePath(path))
+        } catch (e: Exception) {
+            throw IOException(message, e)
+        }
+    }
+
     private fun ensureRemoteDirs(ch: ChannelSftp, path: String) {
         val parts = path.trim('/').split('/').filter { it.isNotEmpty() }
         var current = ""
         for (part in parts) {
             current += "/$part"
-            val exists = runCatching { ch.stat(quoteRemotePath(current)).isDir }.getOrDefault(false)
-            if (!exists) ch.mkdir(current)
+            val attrs = lstatOrNull(ch, current)
+            when {
+                attrs == null -> ch.mkdir(current)
+                attrs.isLink -> throw IOException("目标文件夹是符号链接，已拒绝写入：$current")
+                !attrs.isDir -> throw IOException("已存在同名文件：$current")
+            }
         }
     }
 
@@ -330,19 +358,19 @@ internal fun quoteRemotePath(path: String): String = buildString(path.length) {
     }
 }
 
-/** 区分服务器明确拒绝 rename（原文件保留）与连接中断（替换结果未知） */
+/** 区分服务器明确拒绝 rename（原文件保留）与连接中断/异常响应（替换结果未知） */
 internal fun replaceFailure(e: Exception): IOException {
-    val unknown = e !is SftpException ||
-        e.cause != null ||
-        e.message.orEmpty().let {
-            it.contains("not connected", ignoreCase = true) ||
-                it.contains("channel is down", ignoreCase = true) ||
-                it.contains("session is down", ignoreCase = true)
-        }
-    return if (unknown) {
-        IOException("替换结果未知：连接中断，请重新连接后核对文件内容", e)
-    } else {
+    val message = e.message.orEmpty().trim()
+    val serverRejected = e is SftpException &&
+        e.cause == null &&
+        message.isNotEmpty() &&
+        !message.contains("not connected", ignoreCase = true) &&
+        !message.contains("channel is down", ignoreCase = true) &&
+        !message.contains("session is down", ignoreCase = true)
+    return if (serverRejected) {
         IOException("服务器不支持原子替换，已保留原文件", e)
+    } else {
+        IOException("替换结果未知：连接中断或服务器响应异常，请重新连接后核对文件内容", e)
     }
 }
 

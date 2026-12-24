@@ -75,6 +75,7 @@ internal fun FileEditorScreen(
     var loadFatal by remember(target) { mutableStateOf(false) }
     var decoded by remember(target) { mutableStateOf<DecodedText?>(null) }
     var stamp by remember(target) { mutableStateOf<FileStamp?>(null) }
+    var stampUnverified by remember(target) { mutableStateOf(false) }
     var dirty by remember(target) { mutableStateOf(false) }
     var saving by remember(target) { mutableStateOf(false) }
     var saveError by remember(target) { mutableStateOf<String?>(null) }
@@ -118,6 +119,7 @@ internal fun FileEditorScreen(
             val d = withContext(Dispatchers.IO) { decodeText(bytes) }
             decoded = d
             stamp = newStamp
+            stampUnverified = false
             dirty = false
         } catch (e: CancellationException) {
             throw e
@@ -158,6 +160,11 @@ internal fun FileEditorScreen(
         val d = decoded ?: return
         val editor = editorRef.value ?: return
         if (saving) return
+        if (!force && stampUnverified) {
+            closeAfterSave = closeAfter
+            conflict = true
+            return
+        }
         val text = editor.text.toString()
         saving = true
         saveError = null
@@ -167,7 +174,7 @@ internal fun FileEditorScreen(
                 var conflictDetected = false
                 // 冲突检查与写入放在同一 IO 块，缩小检查后被外部修改的窗口；写入不可取消，避免半截文件
                 val newStamp = withContext(NonCancellable + Dispatchers.IO) {
-                    if (!force && stamp != null) {
+                    if (!force) {
                         val changed = if (target.pane == Pane.Local) {
                             localStamp(File(target.path)) != stamp
                         } else {
@@ -197,6 +204,7 @@ internal fun FileEditorScreen(
                 }
                 val committedUnverified = newStamp == null
                 stamp = newStamp
+                stampUnverified = committedUnverified
                 onSaved()
                 val stillSame = editorRef.value?.text?.toString() == text
                 if (stillSame) {
@@ -382,7 +390,13 @@ internal fun FileEditorScreen(
             LuminDialogCard {
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(stringResource(R.string.editor_conflict_title), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
-                    Text(stringResource(R.string.editor_conflict_message), style = MaterialTheme.typography.bodyMedium, color = LuminColors.TextSecondary)
+                    Text(
+                        stringResource(
+                            if (stampUnverified) R.string.editor_conflict_unverified_message else R.string.editor_conflict_message,
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = LuminColors.TextSecondary,
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         LuminSecondaryButton(
                             onClick = { conflict = false },

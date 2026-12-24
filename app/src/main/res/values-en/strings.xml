@@ -491,6 +491,7 @@ Local data is unaffected.</string>
     <string name="sftp_select_all">Select all</string>
     <string name="sftp_clear_selection">Clear</string>
     <string name="sftp_select_hint">Tap a file to enable the buttons below; long-press to multi-select</string>
+    <string name="sftp_symlink_dir_unsupported">Cannot enter symbolic link folders</string>
     <string name="sftp_edit">Edit</string>
     <string name="editor_save">Save</string>
     <string name="editor_saving">Saving…</string>
@@ -506,6 +507,7 @@ Local data is unaffected.</string>
     <string name="editor_discard">Discard</string>
     <string name="editor_conflict_title">File changed</string>
     <string name="editor_conflict_message">The file changed since it was opened. Overwrite it?</string>
+    <string name="editor_conflict_unverified_message">The last save was committed, but the current file state could not be verified. Reload to check the content, or overwrite.</string>
     <string name="editor_reload">Reload</string>
     <string name="editor_overwrite">Overwrite</string>
     <string name="license_third_party">Third-party components: Sora Editor (LGPL-2.1, https://github.com/Rosemoe/sora-editor); syntax highlighting grammars from the Sora Editor sample and VS Code (MIT); JSch, Bouncy Castle, Termux terminal-emulator and others remain under their own licenses.</string>

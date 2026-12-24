@@ -60,6 +60,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -295,6 +297,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
 
     fun openLocalDir(entry: LocalEntry) {
         if (activeTransfer != null) return
+        if (entry.isLink) {
+            message = context.getString(R.string.sftp_symlink_dir_unsupported)
+            return
+        }
         scope.launch { loadLocal(entry.path) }
     }
 
@@ -358,11 +364,14 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     ) {
         r.mkdirs(remoteDir)
         val children = withContext(Dispatchers.IO) { LocalFileTree.list(dir) }
+        val seenNames = mutableSetOf<String>()
         for (child in children) {
             if (progress.cancelled.get()) throw CancellationException("cancelled")
             // 不跟随符号链接，避免目录链接成环时无限递归
             if (child.isLink) continue
-            val target = joinRemotePath(remoteDir, sanitizeRemoteChildName(child.name))
+            val safeName = sanitizeRemoteChildName(child.name)
+            if (!seenNames.add(safeName)) throw IOException("多个本地文件映射到同一远程名称：$safeName")
+            val target = joinRemotePath(remoteDir, safeName)
             if (child.isDir) {
                 uploadLocalDir(r, File(child.path), target, progress)
             } else {
@@ -453,6 +462,14 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         }
         AppLog.i("SFTP", "uploadSelected count=${entries.size} remotePath=$remotePath")
         val targets = entries.map { it to joinRemotePath(remotePath, sanitizeRemoteChildName(it.name)) }
+        val duplicate = targets.groupBy { it.second }.entries.firstOrNull { it.value.size > 1 }
+        if (duplicate != null) {
+            message = context.getString(
+                R.string.sftp_operation_failed,
+                "多个本地文件映射到同一远程名称：${duplicate.key.substringAfterLast('/')}",
+            )
+            return
+        }
         val label = entries.joinToString(", ") { it.name }.take(40)
         val proceed = {
             startTransfer(label, uploading = true) { progress ->
@@ -478,11 +495,19 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         }
         scope.launch {
             val existing = try {
-                targets.mapNotNull { (entry, path) -> r.stat(path)?.let { entry to it } }
+                targets.mapNotNull { (entry, path) -> r.lstat(path)?.let { entry to it } }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 message = context.getString(R.string.sftp_operation_failed, context.userErrorText(e))
+                return@launch
+            }
+            val linkTarget = existing.firstOrNull { it.second.isLink }
+            if (linkTarget != null) {
+                message = context.getString(
+                    R.string.sftp_operation_failed,
+                    "目标是符号链接，已拒绝覆盖：${linkTarget.first.name}",
+                )
                 return@launch
             }
             if (existing.isNotEmpty()) {
@@ -517,6 +542,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         AppLog.i("SFTP", "downloadSelected count=${entries.size} localPath=$localPath remotePath=$remotePath")
         val sourceDir = remotePath
         val targetDir = File(localPath)
+        if (Files.isSymbolicLink(targetDir.toPath())) {
+            message = context.getString(R.string.sftp_symlink_dir_unsupported)
+            return
+        }
         val label = entries.joinToString(", ") { it.name }.take(40)
         val proceed = {
             startTransfer(label, uploading = false) { progress ->
