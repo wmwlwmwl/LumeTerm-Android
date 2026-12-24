@@ -2,6 +2,7 @@ package com.wmwlwmwl.lumeterm
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class BackgroundHandoffTest {
     @Test
@@ -17,9 +18,11 @@ class BackgroundHandoffTest {
         buffer.handoff({ history.addAll(it) }, { live.add(it) })
 
         assertEquals(listOf<Byte>(1, 2), history.map { it[0] })
+        assertTrue(buffer.chunks.isEmpty(), "交接后历史必须清空，否则下次残留旧输出")
         assertEquals(0, buffer.totalBytes)
         oldCallback(byteArrayOf(3))
         assertEquals(listOf<Byte>(3), live.map { it[0] })
+        assertTrue(buffer.chunks.isEmpty(), "交接后不能再写历史，否则新输出被历史覆盖")
         assertEquals(0, buffer.totalBytes, "交接后不能再写历史，否则新输出被历史覆盖")
     }
 
