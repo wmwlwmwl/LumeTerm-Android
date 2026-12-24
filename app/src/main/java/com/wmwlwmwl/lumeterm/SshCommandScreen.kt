@@ -113,7 +113,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     var quickCommandSearch by remember { mutableStateOf("") }
     var pendingQuickCommand by remember { mutableStateOf<QuickCommand?>(null) }
     val quickCommandParamValues = remember { mutableStateListOf<String>() }
-    val outputHistory = remember(conn.id) { ArrayList<ByteArray>() }
+    val outputHistory = remember(conn.id) { TranscriptBuffer() }
     val connectDetails = remember(conn.id) { mutableStateListOf<String>() }
     var detachedToBackground by remember(conn.id) { mutableStateOf(false) }
     var restoredBackgroundSessionId by remember(conn.id) { mutableStateOf<String?>(null) }
@@ -171,13 +171,6 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         }
         pendingSaveText = ""
     }
-    val maxOutputHistoryBytes = 2 * 1024 * 1024
-    fun trimOutputHistoryLocked() {
-        var totalBytes = outputHistory.sumOf { it.size }
-        while (totalBytes > maxOutputHistoryBytes && outputHistory.isNotEmpty()) {
-            totalBytes -= outputHistory.removeAt(0).size
-        }
-    }
     // reader 线程与主线程都会碰 history，必须串行
     val liveTerminal = remember(conn.id) { java.util.concurrent.atomic.AtomicReference<TermuxTerminalSurface?>(null) }
     /** 实时输出：与历史补放共用 outputHistory 锁，保证旧前缀先入模拟器、每块只写一次 */
@@ -187,12 +180,12 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             val target = liveTerminal.get()
             if (target != null) {
                 // 只有已交给终端的块才能按上限裁剪；注册前到达的是待补放输出，裁剪会丢前缀
-                trimOutputHistoryLocked()
+                outputHistory.trim()
                 target.append(bytes)
             }
         }
     }
-    fun outputHistoryBytes(): Int = synchronized(outputHistory) { outputHistory.sumOf { it.size } }
+    fun outputHistoryBytes(): Int = synchronized(outputHistory) { outputHistory.totalBytes }
     val detachToBackground = {
         val currentShell = shell
         if (currentShell != null && !connecting) {
@@ -581,9 +574,8 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             backgroundEntry.handoff(
                 onHistory = { history ->
                     synchronized(outputHistory) {
-                        outputHistory.clear()
                         liveTerminal.set(null)
-                        history.forEach { outputHistory.add(it) }
+                        outputHistory.replaceAll(history)
                     }
                 },
                 onLive = { bytes -> addLiveOutput(bytes) },
@@ -699,9 +691,9 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         stateRef.terminal = view
         synchronized(outputHistory) {
             if (liveTerminal.get() !== view) {
-                val chunkCount = outputHistory.size
-                view.appendImmediate(outputHistory)
-                trimOutputHistoryLocked()
+                val chunkCount = outputHistory.chunks.size
+                view.appendImmediate(outputHistory.chunks)
+                outputHistory.trim()
                 liveTerminal.set(view)
                 AppLog.i("Term", "flush history chunks=$chunkCount")
             }

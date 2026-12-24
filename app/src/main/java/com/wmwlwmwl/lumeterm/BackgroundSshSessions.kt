@@ -2,48 +2,70 @@ package com.wmwlwmwl.lumeterm
 
 import java.util.UUID
 
-/** 与前台历史同额，按字节限：后台转录不再按块数无限堆 */
+/** 前台历史与后台转录共用的上限：按字节限制，超出从头部丢最旧块 */
 private const val MAX_TRANSCRIPT_BYTES = 2 * 1024 * 1024
 
 /**
- * 后台→前台交接用的转录缓冲：输出与交接都落在 transcript 同一把锁上。
- * shell 读线程可能握着旧回调，交接后仍经这里转投前台，不丢块、不覆盖新输出。
+ * 输出历史缓冲：ArrayDeque + 共享字节计数，2 MiB 上限从头部丢最旧块。
+ * 前台页面与后台会话条目共用同一实例；所有写入（含读线程手里的旧回调）都经过这里，计数才准。
  */
-internal class TranscriptBuffer(val transcript: ArrayList<ByteArray>) {
+class TranscriptBuffer {
+    val chunks = ArrayDeque<ByteArray>()
+    var totalBytes = 0
+        private set
     private var liveSink: ((ByteArray) -> Unit)? = null
 
-    init {
-        // 传入的就是前台 outputHistory：读线程可能同时在写，必须同锁裁剪
-        synchronized(transcript) { trimTranscript() }
-    }
-
-    /** 后台期间进 transcript；恢复交接后统一转投前台 */
+    /** 后台期间进历史；恢复交接后（含读线程仍握着的旧回调）统一转投前台，不在缝隙丢块 */
     fun onOutput(bytes: ByteArray) {
-        synchronized(transcript) {
+        synchronized(this) {
             val sink = liveSink
             if (sink != null) {
                 sink(bytes)
             } else {
-                transcript.add(bytes)
-                trimTranscript()
+                add(bytes)
+                trim()
             }
+        }
+    }
+
+    /** 只追加不裁剪：块还没交付终端时裁掉会丢前缀 */
+    fun add(bytes: ByteArray) {
+        synchronized(this) {
+            chunks.addLast(bytes)
+            totalBytes += bytes.size
+        }
+    }
+
+    /** 超出上限从头部丢最旧块；O(1) 摊还，不按块遍历求和 */
+    fun trim() {
+        synchronized(this) {
+            while (totalBytes > MAX_TRANSCRIPT_BYTES && chunks.isNotEmpty()) {
+                totalBytes -= chunks.removeFirst().size
+            }
+        }
+    }
+
+    /** 换掉全部内容（恢复后台会话时），顺带重置字节计数 */
+    fun replaceAll(history: List<ByteArray>) {
+        synchronized(this) {
+            chunks.clear()
+            totalBytes = 0
+            history.forEach {
+                chunks.addLast(it)
+                totalBytes += it.size
+            }
+            trim()
         }
     }
 
     /** 恢复时原子交接：交出历史并切到前台，之后到达的块一律走 onLive */
     fun handoff(onHistory: (List<ByteArray>) -> Unit, onLive: (ByteArray) -> Unit) {
-        synchronized(transcript) {
-            val history = ArrayList(transcript)
-            transcript.clear()
+        synchronized(this) {
+            val history = ArrayList(chunks)
+            chunks.clear()
+            totalBytes = 0
             liveSink = onLive
             onHistory(history)
-        }
-    }
-
-    private fun trimTranscript() {
-        var total = transcript.sumOf { it.size }
-        while (total > MAX_TRANSCRIPT_BYTES && transcript.isNotEmpty()) {
-            total -= transcript.removeAt(0).size
         }
     }
 }
@@ -53,19 +75,18 @@ object BackgroundSshSessions {
     const val MAX_SESSIONS = 5
 
     /**
-     * transcript 直接用页面正在写的 outputHistory：挂后台换回调时新旧回调写同一列表、同一把锁，
+     * transcript 直接用页面正在写的 outputHistory：挂后台换回调时新旧回调写同一缓冲、同一把锁，
      * 切换瞬间到达的输出不会漏。
      */
     class Entry(
         val sessionId: String,
         val conn: Connection,
         val shell: SshShellSession,
-        transcript: ArrayList<ByteArray>,
+        val transcript: TranscriptBuffer,
     ) {
-        private val buffer = TranscriptBuffer(transcript)
-        fun onOutput(bytes: ByteArray) = buffer.onOutput(bytes)
+        fun onOutput(bytes: ByteArray) = transcript.onOutput(bytes)
         fun handoff(onHistory: (List<ByteArray>) -> Unit, onLive: (ByteArray) -> Unit) =
-            buffer.handoff(onHistory, onLive)
+            transcript.handoff(onHistory, onLive)
     }
 
     private val sessions = linkedMapOf<String, Entry>()
@@ -81,7 +102,7 @@ object BackgroundSshSessions {
      * @return 新条目，已满时返回 null（不修改 map、不关 shell）
      */
     @Synchronized
-    fun put(conn: Connection, shell: SshShellSession, transcript: ArrayList<ByteArray>): Entry? {
+    fun put(conn: Connection, shell: SshShellSession, transcript: TranscriptBuffer): Entry? {
         if (sessions.size >= MAX_SESSIONS) return null
         val sessionId = UUID.randomUUID().toString()
         val entry = Entry(sessionId, conn, shell, transcript)

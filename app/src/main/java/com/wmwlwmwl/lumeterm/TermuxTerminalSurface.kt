@@ -212,7 +212,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
      * 主线程：立即写入模拟器（未初始化时进 pending）。历史补放走这里，
      * 保证随后的清屏/复制/导出看到完整缓冲，不因队列未消费而丢内容或重显。
      */
-    fun appendImmediate(batch: List<ByteArray>) {
+    fun appendImmediate(batch: Collection<ByteArray>) {
         writeBatch(batch)
     }
 
@@ -220,18 +220,21 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     private val inbound = ArrayDeque<ByteArray>()
     private val inboundLock = Any()
     private var drainScheduled = false
-    private val drainRunnable = Runnable {
+    private val drainRunnable = Runnable { drainPendingNow() }
+
+    /** 把已入队未提交的块同步写进模拟器：清屏/复制/导出前要让画面状态跟上队列 */
+    private fun drainPendingNow() {
         val batch = synchronized(inboundLock) {
             drainScheduled = false
             val out = ArrayList<ByteArray>(inbound.size)
             while (inbound.isNotEmpty()) out.add(inbound.removeFirst())
             out
         }
-        if (batch.isEmpty()) return@Runnable
+        if (batch.isEmpty()) return
         writeBatch(batch)
     }
 
-    private fun writeBatch(batch: List<ByteArray>) {
+    private fun writeBatch(batch: Collection<ByteArray>) {
         val current = emulator
         if (current == null) {
             pending.addAll(batch)
@@ -490,6 +493,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
 
     private fun clearTerminalScreen() {
         val current = emulator ?: return
+        drainPendingNow()
         current.screen.clearTranscript()
         val clearSequence = "\u001B[H\u001B[2J\u001B[3J".toByteArray()
         current.append(clearSequence, clearSequence.size)
@@ -499,6 +503,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     }
 
     private fun saveTranscriptToFile() {
+        drainPendingNow()
         val text = emulator?.screen?.getTranscriptText().orEmpty()
         val timestamp = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(Date())
         val fileName = "${sessionHost}_${timestamp}.txt"
@@ -509,6 +514,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
      * 复制整个会话：高度贴内容；宽尽量贴屏；字号略小于终端，避免框比终端窄时过早折行。
      */
     private fun showCopyWholeSessionDialog(clipboard: ClipboardManager?) {
+        drainPendingNow()
         val snapshot = emulator?.screen?.getTranscriptText().orEmpty()
         selectTextDialogOpen = true
 
@@ -635,6 +641,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     }
 
     private fun shareTranscript() {
+        drainPendingNow()
         val text = emulator?.screen?.getTranscriptText() ?: ""
         context.startActivity(
             Intent.createChooser(
