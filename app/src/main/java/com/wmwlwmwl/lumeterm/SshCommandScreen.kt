@@ -113,7 +113,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     var quickCommandSearch by remember { mutableStateOf("") }
     var pendingQuickCommand by remember { mutableStateOf<QuickCommand?>(null) }
     val quickCommandParamValues = remember { mutableStateListOf<String>() }
-    val outputHistory = remember(conn.id) { ArrayList<ByteArray>() }
+    val outputHistory = remember(conn.id) { TranscriptBuffer() }
     val connectDetails = remember(conn.id) { mutableStateListOf<String>() }
     var detachedToBackground by remember(conn.id) { mutableStateOf(false) }
     var restoredBackgroundSessionId by remember(conn.id) { mutableStateOf<String?>(null) }
@@ -133,25 +133,23 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         activeDialogs.toList().forEach { runCatching { it.dismiss() } }
         activeDialogs.clear()
     }
-    /** @return sessionId；已满返回 null（shell 未改回调，调用方决定留在页或断开） */
-    fun parkShellInBackground(currentShell: SshShellSession): String? {
+    /** @return 新条目；已满返回 null（shell 未改回调，调用方决定留在页或断开） */
+    fun parkShellInBackground(currentShell: SshShellSession): BackgroundSshSessions.Entry? {
         if (!BackgroundSshSessions.canAdd()) return null
-        val sessionId = BackgroundSshSessions.put(
-            conn,
-            currentShell,
-            synchronized(outputHistory) { ArrayList(outputHistory) },
-        ) ?: return null
+        // 直接把 outputHistory 交给后台当 transcript：换回调前后新旧回调写同一列表、同一把锁，
+        // 切换瞬间到达的输出不会漏进缝隙（复制一份就会漏）
+        val entry = BackgroundSshSessions.put(conn, currentShell, outputHistory) ?: return null
+        // 回调只认 entry：恢复交接后（读线程手里可能还握着旧回调）仍由 entry 转投前台，不丢块
+        currentShell.setOnOutput { bytes, _ -> entry.onOutput(bytes) }
         // 只捕获 applicationContext，避免 ::localFun 把整个 Composable 作用域钉进后台会话
         val appCtx = appContext
         currentShell.detachUi { id, args -> appCtx.getString(id, *args) }
-        currentShell.setOnOutput { bytes, _ -> BackgroundSshSessions.append(sessionId, bytes) }
-        return sessionId
+        return entry
     }
 
     var showShortcutBar by remember { mutableStateOf(true) }
     // 粘滞 CTRL：亮起时下一个字符转控制符，发完自动灭（对齐 Termux）
     var ctrlMode by remember { mutableStateOf(false) }
-    var keyboardOpenedByTerminal by remember { mutableStateOf(false) }
     var pendingColumns by remember { mutableStateOf(0) }
     var pendingRows by remember { mutableStateOf(0) }
     var lastLoggedLocalCols by remember { mutableStateOf(0) }
@@ -173,31 +171,26 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         }
         pendingSaveText = ""
     }
-    val maxOutputHistoryBytes = 2 * 1024 * 1024
-    fun trimOutputHistoryLocked() {
-        var totalBytes = outputHistory.sumOf { it.size }
-        while (totalBytes > maxOutputHistoryBytes && outputHistory.isNotEmpty()) {
-            totalBytes -= outputHistory.removeAt(0).size
-        }
-    }
     // reader 线程与主线程都会碰 history，必须串行
-    fun addOutput(bytes: ByteArray) {
+    val liveTerminal = remember(conn.id) { java.util.concurrent.atomic.AtomicReference<TermuxTerminalSurface?>(null) }
+    /** 实时输出：与历史补放共用 outputHistory 锁，保证旧前缀先入模拟器、每块只写一次 */
+    fun addLiveOutput(bytes: ByteArray) {
         synchronized(outputHistory) {
             outputHistory.add(bytes)
-            trimOutputHistoryLocked()
+            val target = liveTerminal.get()
+            if (target != null) {
+                // 只有已交给终端的块才能按上限裁剪；注册前到达的是待补放输出，裁剪会丢前缀
+                outputHistory.trim()
+                target.append(bytes)
+            }
         }
     }
-    fun outputHistoryBytes(): Int = synchronized(outputHistory) { outputHistory.sumOf { it.size } }
-    fun forEachOutputChunk(block: (ByteArray) -> Unit) {
-        synchronized(outputHistory) {
-            outputHistory.forEach(block)
-        }
-    }
+    fun outputHistoryBytes(): Int = synchronized(outputHistory) { outputHistory.totalBytes }
     val detachToBackground = {
         val currentShell = shell
         if (currentShell != null && !connecting) {
-            val backgroundSessionId = parkShellInBackground(currentShell)
-            if (backgroundSessionId == null) {
+            val backgroundEntry = parkShellInBackground(currentShell)
+            if (backgroundEntry == null) {
                 // 已满：不离开页面，让用户先断旧会话
                 Toast.makeText(
                     context,
@@ -207,7 +200,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             } else {
                 detachedToBackground = true
                 dismissTrackedDialogs()
-                SshBackgroundService.start(context, backgroundSessionId)
+                SshBackgroundService.start(context, backgroundEntry.sessionId)
                 onBack()
             }
         }
@@ -244,9 +237,9 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     val showAuthFailedPrompt = {
         val input = EditText(context).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            transformationMethod = PasswordTransformationMethod.getInstance()
             setSingleLine(true)
-            post { transformationMethod = PasswordTransformationMethod.getInstance() }
+            // 必须在 setSingleLine 之后：它会替换并清掉之前设置的显示转换
+            transformationMethod = PasswordTransformationMethod.getInstance()
         }
         val showPasswordOption = CheckBox(context).apply {
             text = context.getString(R.string.show_password)
@@ -389,7 +382,6 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             if (System.currentTimeMillis() >= ignoreTerminalTapUntil) {
                 showShortcutBar = !showShortcutBar
             }
-            keyboardOpenedByTerminal = true
             focusRequester.requestFocus()
             keyboard?.show()
         }
@@ -540,13 +532,14 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             }
             terminal = null
             stateRef.terminal = null
+            synchronized(outputHistory) { liveTerminal.set(null) }
             // 连接中 shell 状态可能还是 null，但 stateRef.shell 已指向 nextShell
             val currentShell = shell ?: stateRef.shell
             if (!detachedToBackground && !closingPage && currentShell != null && currentShell.isConnected) {
                 // 已连上才尝试挂后台；满了或握手中途则直接关掉，避免孤儿会话
-                val sessionId = parkShellInBackground(currentShell)
-                if (sessionId != null) {
-                    SshBackgroundService.start(context, sessionId)
+                val backgroundEntry = parkShellInBackground(currentShell)
+                if (backgroundEntry != null) {
+                    SshBackgroundService.start(context, backgroundEntry.sessionId)
                     detachedToBackground = true
                 } else {
                     currentShell.close()
@@ -577,18 +570,16 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             AppLog.i("Term", "restore background session=${backgroundEntry.sessionId}")
             restoredBackgroundSessionId = backgroundEntry.sessionId
             SshBackgroundService.release(context, backgroundEntry.sessionId)
-            outputHistory.clear()
-            backgroundEntry.transcript.forEach { bytes ->
-                addOutput(bytes)
-                (stateRef.terminal ?: terminal)?.append(bytes)
-            }
-            backgroundEntry.shell.setOnOutput { bytes, _ ->
-                val view = stateRef.terminal ?: terminal
-                view?.post {
-                    addOutput(bytes)
-                    view.append(bytes)
-                }
-            }
+            // 锁内交接：take 后到重绑前到达的块仍由 entry 接入，不在缝隙丢
+            backgroundEntry.handoff(
+                onHistory = { history ->
+                    synchronized(outputHistory) {
+                        liveTerminal.set(null)
+                        outputHistory.replaceAll(history)
+                    }
+                },
+                onLive = { bytes -> addLiveOutput(bytes) },
+            )
             shell = backgroundEntry.shell
             stateRef.shell = backgroundEntry.shell
             shellReady = true
@@ -598,22 +589,11 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         connecting = true
         shellReady = false
         AppLog.i("Term", "connecting ${sshConn.username}@${sshConn.host}:${sshConn.port}")
-        // 实时输出：只 append 到「当时」的 terminal，并给该 view 打标记，避免 history 再刷双份
+        // 实时输出：与历史补放共用同一把锁；liveTerminal 只在补放完成后置位
         val nextShell = SshShellSession(
             store = store,
             conn = sshConn,
-            onOutput = { bytes, _ ->
-                // history 可在 reader 线程写（已同步）；UI 必须 post
-                addOutput(bytes)
-                val view = stateRef.terminal ?: terminal
-                if (view != null) {
-                    view.post {
-                        view.append(bytes)
-                        // 已实时写过的 view 不再 history flush
-                        view.setTag(R.id.lumin_term_live_output, true)
-                    }
-                }
-            },
+            onOutput = { bytes, _ -> addLiveOutput(bytes) },
             // 从一开始就用 applicationContext，避免会话在前台异常路径也钉住 Activity
             resolveText = { id, args -> appContext.getString(id, *args) },
             onStatus = { detail ->
@@ -628,7 +608,6 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             confirmHostKey = { confirmHostKey(it) },
         )
         stateRef.shell = nextShell
-        var keepConnectPage = false
         try {
             // 握手阶段用 NonCancellable 保护：重组取消协程时不要把已连上的会话当失败关掉
             withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
@@ -684,11 +663,9 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                             rawErrorText.contains("认证失败")
                         )
                     if (isAuthFailure) {
-                        keepConnectPage = true
                         connectDetails.add(context.getString(R.string.auth_failed_retry_password))
                         showAuthFailedPrompt()
                     } else {
-                        keepConnectPage = true
                         connectDetails.add(
                             context.getString(
                                 R.string.connection_failed_detail,
@@ -700,25 +677,27 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                 }
             }
         } finally {
-            if (!keepConnectPage) connecting = false
+            // 弹窗关闭不保证走按钮/取消回调（dispose、程序 dismiss），这里统一复位，
+            // 否则 connecting 停在 true 会留下全屏连接遮罩并把工具栏藏掉
+            connecting = false
             AppLog.i("Term", "connect effect done ready=$shellReady connecting=$connecting")
         }
     }
 
-    // terminal 后挂载且「从未实时写过」时才刷 history，避免 MOTD 双份
+    // 视图一挂载就接管输出，别等 shellReady：否则注册前到达的输出只能无限堆在 outputHistory
+    // （裁剪会丢前缀）。同一把锁内先补放历史前缀再置位；liveTerminal 已指向该 view 说明已补放过
     LaunchedEffect(terminal, shellReady) {
         val view = terminal ?: return@LaunchedEffect
         stateRef.terminal = view
-        val empty = synchronized(outputHistory) { outputHistory.isEmpty() }
-        if (!shellReady || empty) return@LaunchedEffect
-        if (view.getTag(R.id.lumin_term_live_output) == true) {
-            AppLog.d("Term", "skip history flush: view already has live output")
-            return@LaunchedEffect
+        synchronized(outputHistory) {
+            if (liveTerminal.get() !== view) {
+                val chunkCount = outputHistory.chunks.size
+                view.appendImmediate(outputHistory.chunks)
+                outputHistory.trim()
+                liveTerminal.set(view)
+                AppLog.i("Term", "flush history chunks=$chunkCount")
+            }
         }
-        val chunkCount = synchronized(outputHistory) { outputHistory.size }
-        AppLog.i("Term", "flush history chunks=$chunkCount")
-        forEachOutputChunk { view.append(it) }
-        view.setTag(R.id.lumin_term_live_output, true)
     }
 
     // 连上后同步一次真实尺寸：pty 建连时开的是保守的 80x24，不纠正的话全屏程序按 24 行排版

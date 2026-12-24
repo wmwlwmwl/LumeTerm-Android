@@ -121,12 +121,14 @@ class LocalStore(context: Context) {
             // 代次核对与写入同一临界区：期间用户保存过连接/排序就拒绝，避免旧快照覆盖新改动
             if (expectVersion != null && syncDataVersion.get() != expectVersion) return false
             val editor = prefs.edit()
-                .putString("connections_enc", encryptSecret(connectionsToJson(snapshot.connections)))
-                .putString("credentials_enc", encryptSecret(credentialsToJson(snapshot.credentials)))
-                .putString("proxy_nodes_enc", encryptSecret(proxyNodesToJson(snapshot.proxyNodes)))
-                .putString("quick_commands_enc", snapshot.quickCommands.takeIf { it.isNotBlank() }?.let(::encryptSecret).orEmpty())
-                .putString("ai_providers_enc", snapshot.aiProvidersRaw.takeIf { it.isNotBlank() }?.let(::encryptSecret).orEmpty())
-                .putString("ai_global_settings_enc", snapshot.aiGlobalSettingsRaw.takeIf { it.isNotBlank() }?.let(::encryptSecret).orEmpty())
+            // 值没变就不重加密：同步在每次增删改后都会触发，AES-GCM 重算全部字段是固定开销
+            putSecretIfChanged(editor, "connections_enc", connectionsToJson(snapshot.connections))
+            putSecretIfChanged(editor, "credentials_enc", credentialsToJson(snapshot.credentials))
+            putSecretIfChanged(editor, "proxy_nodes_enc", proxyNodesToJson(snapshot.proxyNodes))
+            putSecretIfChanged(editor, "quick_commands_enc", snapshot.quickCommands)
+            putSecretIfChanged(editor, "ai_providers_enc", snapshot.aiProvidersRaw)
+            putSecretIfChanged(editor, "ai_global_settings_enc", snapshot.aiGlobalSettingsRaw)
+            editor
                 .putString(
                     "sync_tombstones",
                     tombstonesStoreToJson(
@@ -149,6 +151,20 @@ class LocalStore(context: Context) {
             }
             return editor.commit()
         }
+    }
+
+    /** 字段未变（明文相同）则复用已有密文，不重跑 AES-GCM；无值写空串。 */
+    private fun putSecretIfChanged(editor: android.content.SharedPreferences.Editor, key: String, plain: String) {
+        val value = plain.takeIf { it.isNotBlank() } ?: run {
+            editor.putString(key, "")
+            return
+        }
+        val existing = prefs.getString(key, "").orEmpty()
+        if (existing.isNotBlank()) {
+            val same = runCatching { decryptSecret(existing) == value }.getOrDefault(false)
+            if (same) return
+        }
+        editor.putString(key, encryptSecret(value))
     }
 
     fun loadConnections(): List<Connection> = connectionsFromJson(loadSensitive("connections"))

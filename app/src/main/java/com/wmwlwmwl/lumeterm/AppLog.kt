@@ -150,7 +150,8 @@ object AppLog {
 
     private fun forceAppend(level: String, tag: String, msg: String) {
         val file = logFile ?: return
-        val line = "${timeFmt.format(Date())} $level/$tag: $msg"
+        // 在提交任务前取事件时间：执行器积压时时间戳仍是事件发生时刻
+        val at = Date()
         io.execute {
             runCatching {
                 if (file.exists() && file.length() > MAX_BYTES) {
@@ -160,7 +161,8 @@ object AppLog {
                         file.renameTo(bak)
                     }
                 }
-                file.appendText(line + "\n")
+                // 时间格式化在单线程 executor 内做：SimpleDateFormat 非线程安全
+                file.appendText("${timeFmt.format(at)} $level/$tag: $msg\n")
             }
         }
     }

@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <!-- 标记终端 View 已收到实时 SSH 输出，避免 history 再刷双份 -->
-    <item name="lumin_term_live_output" type="id" />
-</resources>

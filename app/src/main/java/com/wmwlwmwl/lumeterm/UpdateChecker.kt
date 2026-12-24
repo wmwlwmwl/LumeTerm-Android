@@ -3,8 +3,8 @@ package com.wmwlwmwl.lumeterm
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
 
 data class AppUpdateInfo(
     val latestVersion: String,
@@ -59,17 +59,18 @@ object UpdateChecker {
         repo: String = DEFAULT_REPO,
     ): Result<AppUpdateInfo> = withContext(Dispatchers.IO) {
         runCatching {
-            val conn = (URL(releasesLatestApi(repo)).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 12_000
-                readTimeout = 12_000
-                requestMethod = "GET"
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "LumeTerm-Android")
-            }
-            try {
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            val request = Request.Builder()
+                .url(releasesLatestApi(repo))
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "LumeTerm-Android")
+                .get()
+                .build()
+            // 更新检查是后台静默行为：共享连接池；调用整体 12s 超时兜底
+            val call = SharedOkHttpClient.newCall(request)
+            call.timeout().timeout(12, TimeUnit.SECONDS)
+            call.execute().use { response ->
+                val code = response.code
+                val body = response.body?.string().orEmpty()
                 if (code == 404) {
                     return@runCatching AppUpdateInfo(
                         latestVersion = currentVersionName,
@@ -122,8 +123,6 @@ object UpdateChecker {
                     apkName = apkName,
                     releaseNotes = notes,
                 )
-            } finally {
-                conn.disconnect()
             }
         }
     }

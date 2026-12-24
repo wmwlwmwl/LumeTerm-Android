@@ -29,6 +29,7 @@ private const val SKIP_STARTUP_SYNC = "skip_startup_sync"
 class MainActivity : ComponentActivity() {
     private val requestedSessionIdState = mutableStateOf<String?>(null)
     private var onVolumeKeyAdjustFontSize: ((Boolean) -> Boolean)? = null
+    private var windowThemeDark: Boolean? = null
 
     fun setVolumeKeyFontSizeCallback(callback: ((Boolean) -> Boolean)?) {
         onVolumeKeyAdjustFontSize = callback
@@ -77,6 +78,12 @@ class MainActivity : ComponentActivity() {
                     // Light status/nav bars = dark icons (for light UI). Dark UI needs light icons.
                     controller.isAppearanceLightStatusBars = useLightSystemBars
                     controller.isAppearanceLightNavigationBars = useLightSystemBars
+                }
+                // 原生 AlertDialog/EditText 继承 Activity 主题；主题可能是用户显式选的（与系统深浅不同）
+                val darkUi = LuminColors.isDark
+                if (windowThemeDark != darkUi) {
+                    windowThemeDark = darkUi
+                    setTheme(if (darkUi) R.style.AppTheme_Dark else R.style.AppTheme_Light)
                 }
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     Box(Modifier.fillMaxSize().statusBarsPadding()) {

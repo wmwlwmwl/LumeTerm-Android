@@ -27,6 +27,9 @@ import com.termux.view.TerminalRenderer
 import kotlin.math.hypot
 import kotlin.math.max
 
+/** 单轮最多写进模拟器的字节数：约几毫秒解析量，积压时分轮处理，中间能响应输入 */
+private const val DRAIN_LIMIT_BYTES = 64 * 1024
+
 class TermuxTerminalSurface(context: Context) : View(context) {
     private var textSizePx = 20
     private var renderer = TerminalRenderer(textSizePx, Typeface.MONOSPACE)
@@ -57,8 +60,8 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     private var selectionEnd: Pair<Int, Int>? = null
     /** 选择文本对话框打开时：冻结自动滚到底，且对话框只用打开瞬间的快照 */
     private var selectTextDialogOpen = false
-    /** 原生 AlertDialog 会钉住 View/Context；页面销毁前必须 dismiss */
-    private var activeDialog: AlertDialog? = null
+    /** 原生 AlertDialog 会钉住 View/Context；页面销毁前必须全部 dismiss */
+    private val activeDialogs = ArrayList<AlertDialog>()
     private val pending = ArrayList<ByteArray>()
     /** 待应用的行列：键盘动画期间只记不重排，见 onSizeChanged */
     private var pendingResize: Pair<Int, Int>? = null
@@ -66,6 +69,8 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     private var resizeRedrawPending = false
     /** 抑制重画时保留的上一帧；不能只 return，否则 View 会先被系统清成背景色。 */
     private var resizeSnapshot: Bitmap? = null
+    /** 复用上一块快照：键盘动画结束后尺寸不变时不必每帧新建/回收整屏 Bitmap */
+    private var snapshotPool: Bitmap? = null
     private var resizeStartedAtMs = 0L
     private var resizeOutputBytes = 0
     private var resizeOutputChunks = 0
@@ -73,7 +78,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         val elapsed = if (resizeStartedAtMs == 0L) 0L else System.currentTimeMillis() - resizeStartedAtMs
         AppLog.d("Term", "resize redraw release reason=$reason elapsed=${elapsed}ms outputBytes=$resizeOutputBytes chunks=$resizeOutputChunks")
         resizeRedrawPending = false
-        resizeSnapshot?.recycle()
+        snapshotPool = resizeSnapshot
         resizeSnapshot = null
         resizeStartedAtMs = 0L
         resizeOutputBytes = 0
@@ -94,12 +99,12 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                 // 先把当前完整画面保存下来。仅在 onDraw 里 return 会留下系统清屏后的黑帧，
                 // 所以看起来仍会闪；保存上一帧才能真正做到无缝替换。
                 if (width > 0 && height > 0) {
-                    resizeSnapshot?.recycle()
-                    val snapshot = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                    resizeSnapshot = snapshot
+                    val snapshot = (snapshotPool ?: resizeSnapshot)?.takeIf { !it.isRecycled && it.width == width && it.height == height }
+                        ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                     val snapshotCanvas = Canvas(snapshot)
                     snapshotCanvas.drawColor(surfaceBackgroundColor)
                     renderer.render(current, snapshotCanvas, topRow, -1, -1, -1, -1)
+                    resizeSnapshot = snapshot
                 }
                 resizeRedrawPending = true
                 resizeStartedAtMs = System.currentTimeMillis()
@@ -113,6 +118,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                 postDelayed(drawAfterResize, 600)
                 postDelayed(forceResizeRelease, 1200)
                 current.resize(columns, rows, renderer.fontWidth.toInt(), renderer.fontLineSpacing)
+                linksDirty = true
                 onResize(columns, rows)
             }
         }
@@ -135,6 +141,11 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         textSize = 32f
         typeface = Typeface.DEFAULT_BOLD
     }
+    private val copyHintPaint = Paint()
+    /** 链接扫描结果缓存：输出/滚动/改尺寸/改字号才失效，onDraw 每帧不再重算 */
+    private data class CachedLink(val visRow: Int, val col0: Int, val col1: Int)
+    private val cachedLinks = ArrayList<CachedLink>()
+    private var linksDirty = true
 
     init {
         isFocusable = false
@@ -150,17 +161,16 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     }
 
     private fun trackDialog(dialog: AlertDialog): AlertDialog {
-        activeDialog?.takeIf { it !== dialog && it.isShowing }?.dismiss()
-        activeDialog = dialog
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
         return dialog
     }
 
     /** Compose 页面 dispose / 会话切换时调用，避免原生对话框泄漏 Activity */
     fun dismissUiDialogs() {
-        val dialog = activeDialog
-        activeDialog = null
         selectTextDialogOpen = false
-        runCatching { dialog?.dismiss() }
+        activeDialogs.toList().forEach { runCatching { it.dismiss() } }
+        activeDialogs.clear()
     }
 
     private fun applyDefaultColors() {
@@ -191,26 +201,67 @@ class TermuxTerminalSurface(context: Context) : View(context) {
             val columns = max(20, (width / renderer.fontWidth).toInt())
             val rows = max(5, height / renderer.fontLineSpacing)
             current.resize(columns, rows, renderer.fontWidth.toInt(), renderer.fontLineSpacing)
+            linksDirty = true
             onResize(columns, rows)
             invalidate()
         }
     }
 
     fun append(data: ByteArray) {
+        enqueue(data)
+    }
+
+    /**
+     * 主线程：立即写入模拟器（未初始化时进 pending）。历史补放走这里，
+     * 保证随后的清屏/复制/导出看到完整缓冲，不因队列未消费而丢内容或重显。
+     */
+    fun appendImmediate(batch: Collection<ByteArray>) {
+        writeBatch(batch)
+    }
+
+    /** 读线程侧：攒批直到主线程取走。只在队列由空变非空时 post 一次，避免每 32KB 一块刷爆主线程。 */
+    private val inbound = ArrayDeque<ByteArray>()
+    private val inboundLock = Any()
+    private var drainScheduled = false
+    private val drainRunnable = Runnable { drainPendingNow(DRAIN_LIMIT_BYTES) }
+
+    /**
+     * 把已入队未提交的块写进模拟器。limitBytes 为单轮上限：积压时按上限分轮，轮间让出主线程，
+     * 否则远端持续高速输出时触摸/返回/Ctrl-C 要等整批解析完。菜单操作传默认值，一次排空。
+     */
+    private fun drainPendingNow(limitBytes: Int = Int.MAX_VALUE) {
+        val batch: ArrayList<ByteArray>
+        val more: Boolean
+        synchronized(inboundLock) {
+            batch = ArrayList() // 不按 inbound.size 预分配：分轮时每轮都按全部积压量分配，总量随积压量平方增长
+            var bytes = 0
+            while (inbound.isNotEmpty() && bytes < limitBytes) {
+                val chunk = inbound.removeFirst()
+                batch.add(chunk)
+                bytes += chunk.size
+            }
+            more = inbound.isNotEmpty()
+            drainScheduled = more
+        }
+        if (batch.isNotEmpty()) writeBatch(batch)
+        if (more) post(drainRunnable)
+    }
+
+    private fun writeBatch(batch: Collection<ByteArray>) {
         val current = emulator
         if (current == null) {
-            pending.add(data)
+            pending.addAll(batch)
             return
         }
-        current.append(data, data.size)
-        if (resizeRedrawPending) {
-            resizeOutputBytes += data.size
-            resizeOutputChunks++
+        for (data in batch) {
+            current.append(data, data.size)
+            if (resizeRedrawPending) {
+                resizeOutputBytes += data.size
+                resizeOutputChunks++
+            }
         }
-        // 选文本对话框打开时不要强制滚到最新，避免用户在对话框里滑不动
-        if (!selectTextDialogOpen) {
-            topRow = 0
-        }
+        linksDirty = true
+        if (!selectTextDialogOpen) topRow = 0
         if (resizeRedrawPending) {
             // 初始等待 600ms；之后每批输出后再等 150ms。
             // 600ms 覆盖 SSH WINCH 异步发送的延迟，避免远端尚未收到 WINCH 就提前显示旧缓冲区。
@@ -219,6 +270,17 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         } else {
             postInvalidate()
         }
+    }
+
+    private fun enqueue(data: ByteArray) {
+        val shouldPost = synchronized(inboundLock) {
+            inbound.addLast(data)
+            if (drainScheduled) false else {
+                drainScheduled = true
+                true
+            }
+        }
+        if (shouldPost) post(drainRunnable)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -256,6 +318,8 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         resizeRedrawPending = false
         resizeSnapshot?.recycle()
         resizeSnapshot = null
+        snapshotPool?.recycle()
+        snapshotPool = null
         super.onDetachedFromWindow()
     }
 
@@ -281,14 +345,14 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         var row = emulator.cursorRow
         while (row > 0) {
             // 上一行若换行续写，则仍属当前输入
-            if (!runCatching { screen.getLineWrap(row - 1) }.getOrDefault(false)) break
+            if (!screen.getLineWrap(row - 1)) break
             row--
         }
         return row
     }
 
     private fun lineTextAt(screen: com.termux.terminal.TerminalBuffer, cols: Int, row: Int): String =
-        runCatching { screen.getSelectedText(0, row, cols - 1, row, false, false) }.getOrDefault("")
+        screen.getSelectedText(0, row, cols - 1, row, false, false).orEmpty()
 
     private fun logicalParts(
         screen: com.termux.terminal.TerminalBuffer,
@@ -300,7 +364,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         startHintRow = hintRow,
         maxRow = maxRow,
         minRow = minRow,
-        isWrapAt = { r -> runCatching { screen.getLineWrap(r) }.getOrDefault(false) },
+        isWrapAt = { r -> screen.getLineWrap(r) },
         lineText = { r -> lineTextAt(screen, cols, r) },
     )
 
@@ -309,55 +373,59 @@ class TermuxTerminalSurface(context: Context) : View(context) {
      * wrap 续行拼成逻辑行再匹配，换行 URL 完整高亮/可点。
      */
     private fun drawLinkHighlights(canvas: Canvas, emulator: TerminalEmulator) {
-        val screen = emulator.screen
-        val cols = emulator.mColumns
-        val rows = emulator.mRows
         val fontWidth = renderer.fontWidth
         val step = renderer.fontLineSpacing.toFloat()
         if (step <= 0f) return
-        val skipFrom = inputStartRow(emulator)
-        val gap = (3.5f * resources.displayMetrics.density).coerceAtMost(step * 0.3f)
-        val minRow = topRow
-        val maxRow = topRow + rows - 1
-        val drawn = HashSet<String>()
-        var i = 0
-        while (i < rows) {
-            val row = topRow + i
-            if (row >= skipFrom) break
-            // 续行交给逻辑行起点处理，避免重复
-            if (row > minRow && runCatching { screen.getLineWrap(row - 1) }.getOrDefault(false)) {
-                i++
-                continue
-            }
-            val parts = logicalParts(screen, cols, row, minRow, maxOf(maxRow, skipFrom - 1))
-            val spans = findTerminalUrlSpans(parts.joined)
-            for (span in spans) {
-                val id = "${parts.startRow}:${span.start}-${span.end}:${span.url}"
-                if (!drawn.add(id)) continue
-                // 按逻辑行分段画每条物理行的下划线
-                var cursor = 0
-                parts.texts.forEachIndexed { segIdx, text ->
-                    val segStart = cursor
-                    val segEnd = cursor + text.length
-                    cursor = segEnd
-                    if (span.end <= segStart || span.start >= segEnd) return@forEachIndexed
-                    val physRow = parts.startRow + segIdx
-                    val vis = physRow - topRow
-                    if (vis < 0 || vis >= rows || physRow >= skipFrom) return@forEachIndexed
-                    // span 是字符串下标；中文等宽字符占 2 列，必须映射到终端列再乘 fontWidth
-                    val localStart = (span.start - segStart).coerceAtLeast(0)
-                    val localEnd = (span.end - segStart).coerceAtMost(text.length)
-                    if (localEnd <= localStart) return@forEachIndexed
-                    val col0 = stringIndexToColumn(text, localStart)
-                    val col1 = stringIndexToColumn(text, localEnd)
-                    if (col1 <= col0) return@forEachIndexed
-                    val left = col0 * fontWidth
-                    val right = col1 * fontWidth
-                    val underlineY = (vis + 1) * step + gap
-                    canvas.drawLine(left, underlineY, right, underlineY, linkUnderlinePaint)
+        if (linksDirty) {
+            linksDirty = false
+            cachedLinks.clear()
+            val screen = emulator.screen
+            val cols = emulator.mColumns
+            val rows = emulator.mRows
+            val skipFrom = inputStartRow(emulator)
+            val minRow = topRow
+            val maxRow = topRow + rows - 1
+            val drawn = HashSet<String>()
+            var i = 0
+            while (i < rows) {
+                val row = topRow + i
+                if (row >= skipFrom) break
+                // 续行交给逻辑行起点处理，避免重复
+                if (row > minRow && screen.getLineWrap(row - 1)) {
+                    i++
+                    continue
                 }
+                val parts = logicalParts(screen, cols, row, minRow, maxOf(maxRow, skipFrom - 1))
+                val spans = findTerminalUrlSpans(parts.joined)
+                for (span in spans) {
+                    val id = "${parts.startRow}:${span.start}-${span.end}:${span.url}"
+                    if (!drawn.add(id)) continue
+                    // 按逻辑行分段画每条物理行的下划线
+                    var cursor = 0
+                    parts.texts.forEachIndexed { segIdx, text ->
+                        val segStart = cursor
+                        val segEnd = cursor + text.length
+                        cursor = segEnd
+                        if (span.end <= segStart || span.start >= segEnd) return@forEachIndexed
+                        val physRow = parts.startRow + segIdx
+                        val vis = physRow - topRow
+                        if (vis < 0 || vis >= rows || physRow >= skipFrom) return@forEachIndexed
+                        // span 是字符串下标；中文等宽字符占 2 列，必须映射到终端列再乘 fontWidth
+                        val localStart = (span.start - segStart).coerceAtLeast(0)
+                        val localEnd = (span.end - segStart).coerceAtMost(text.length)
+                        if (localEnd <= localStart) return@forEachIndexed
+                        val col0 = stringIndexToColumn(text, localStart)
+                        val col1 = stringIndexToColumn(text, localEnd)
+                        if (col1 > col0) cachedLinks.add(CachedLink(vis, col0, col1))
+                    }
+                }
+                i += parts.texts.size.coerceAtLeast(1)
             }
-            i += parts.texts.size.coerceAtLeast(1)
+        }
+        val gap = (3.5f * resources.displayMetrics.density).coerceAtMost(step * 0.3f)
+        for (link in cachedLinks) {
+            val underlineY = (link.visRow + 1) * step + gap
+            canvas.drawLine(link.col0 * fontWidth, underlineY, link.col1 * fontWidth, underlineY, linkUnderlinePaint)
         }
     }
 
@@ -383,8 +451,8 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         val barColor = if (copyScreenStep == 1) Color.rgb(244, 67, 54) else Color.rgb(76, 175, 80)
         val text = context.getString(if (copyScreenStep == 1) R.string.copy_start_hint else R.string.copy_end_hint)
         val top = height - 56f
-        val paint = Paint().apply { color = barColor }
-        canvas.drawRect(0f, top, width.toFloat(), height.toFloat(), paint)
+        copyHintPaint.color = barColor
+        canvas.drawRect(0f, top, width.toFloat(), height.toFloat(), copyHintPaint)
         canvas.drawText(text, width / 2f, top + 37f, hintPaint)
     }
 
@@ -432,22 +500,23 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                     }
                 }
                 .show()
-        ).setOnDismissListener {
-            if (activeDialog === it) activeDialog = null
-        }
+        )
         return true
     }
 
     private fun clearTerminalScreen() {
         val current = emulator ?: return
+        drainPendingNow()
         current.screen.clearTranscript()
         val clearSequence = "\u001B[H\u001B[2J\u001B[3J".toByteArray()
         current.append(clearSequence, clearSequence.size)
         topRow = 0
+        linksDirty = true
         invalidate()
     }
 
     private fun saveTranscriptToFile() {
+        drainPendingNow()
         val text = emulator?.screen?.getTranscriptText().orEmpty()
         val timestamp = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(Date())
         val fileName = "${sessionHost}_${timestamp}.txt"
@@ -458,6 +527,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
      * 复制整个会话：高度贴内容；宽尽量贴屏；字号略小于终端，避免框比终端窄时过早折行。
      */
     private fun showCopyWholeSessionDialog(clipboard: ClipboardManager?) {
+        drainPendingNow()
         val snapshot = emulator?.screen?.getTranscriptText().orEmpty()
         selectTextDialogOpen = true
 
@@ -562,14 +632,14 @@ class TermuxTerminalSurface(context: Context) : View(context) {
 
         val fitAgain = Runnable { fitHeightOnce(thenScrollEnd = true) }
         val scrollEnd = Runnable { scrollToEnd() }
+
+        trackDialog(dialog)
         dialog.setOnDismissListener {
             selectTextDialogOpen = false
-            if (activeDialog === dialog) activeDialog = null
+            activeDialogs.remove(dialog)
             scroll.removeCallbacks(fitAgain)
             scroll.removeCallbacks(scrollEnd)
         }
-
-        trackDialog(dialog)
         dialog.show()
         dialog.window?.setLayout(dialogW, android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
         // 去掉 Material 默认 customView 左右大间距，否则有效内容区又窄一截
@@ -584,6 +654,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     }
 
     private fun shareTranscript() {
+        drainPendingNow()
         val text = emulator?.screen?.getTranscriptText() ?: ""
         context.startActivity(
             Intent.createChooser(
@@ -742,9 +813,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                 }
                 .setNegativeButton(context.getString(R.string.cancel), null)
                 .show()
-        ).setOnDismissListener {
-            if (activeDialog === it) activeDialog = null
-        }
+        )
     }
 
     private fun openUrl(url: String) {
@@ -755,6 +824,11 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         } catch (_: ActivityNotFoundException) {
             Toast.makeText(context, context.getString(R.string.open_link_failed), Toast.LENGTH_SHORT).show()
         }
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -778,6 +852,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                     val activeRows = emulator?.screen?.activeTranscriptRows ?: 0
                     topRow = (topRow - deltaRows).coerceIn(-activeRows, 0)
                     lastY = event.y
+                    linksDirty = true
                     invalidate()
                 }
                 return true
@@ -805,6 +880,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                 } else if (!movedFar && handleLinkTap(event)) {
                     // 点到链接：已弹窗
                 } else if (!movedTap) {
+                    performClick()
                     onTap()
                 }
                 return true
