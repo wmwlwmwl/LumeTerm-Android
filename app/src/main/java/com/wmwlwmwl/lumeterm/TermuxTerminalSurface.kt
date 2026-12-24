@@ -233,7 +233,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         val batch: ArrayList<ByteArray>
         val more: Boolean
         synchronized(inboundLock) {
-            batch = ArrayList(inbound.size)
+            batch = ArrayList() // 不按 inbound.size 预分配：分轮时每轮都按全部积压量分配，总量随积压量平方增长
             var bytes = 0
             while (inbound.isNotEmpty() && bytes < limitBytes) {
                 val chunk = inbound.removeFirst()
