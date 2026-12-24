@@ -113,4 +113,21 @@ class FileEditorTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun writesThroughLocalSymlinkTarget() {
+        val dir = Files.createTempDirectory("lumeterm-editor-link").toFile()
+        try {
+            val target = File(dir, "real.txt").apply { writeText("old") }
+            val link = File(dir, "link.txt")
+            val created = runCatching { Files.createSymbolicLink(link.toPath(), target.toPath()) }.isSuccess
+            if (created) {
+                writeLocalTextFile(link, "new".toByteArray())
+                assertEquals("new", target.readText())
+                assertTrue(Files.isSymbolicLink(link.toPath()))
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

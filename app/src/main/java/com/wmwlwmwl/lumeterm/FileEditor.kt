@@ -200,12 +200,18 @@ fun localStamp(file: File): FileStamp? =
     if (file.exists()) FileStamp(file.length(), file.lastModified()) else null
 
 fun writeLocalTextFile(file: File, bytes: ByteArray) {
-    val parent = file.parentFile ?: throw IOException("无法写入该目录")
-    val temp = File.createTempFile(".${file.name}.", ".lumeterm.tmp", parent)
+    // 符号链接编辑：写到真实目标，避免 rename 把链接本身替换成普通文件
+    val target = if (Files.isSymbolicLink(file.toPath())) {
+        runCatching { file.toPath().toRealPath().toFile() }.getOrDefault(file)
+    } else {
+        file
+    }
+    val parent = target.parentFile ?: throw IOException("无法写入该目录")
+    val temp = File.createTempFile(".${target.name}.", ".lumeterm.tmp", parent)
     try {
         temp.writeBytes(bytes)
         try {
-            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         } catch (e: IOException) {
             throw IOException("无法替换文件，已保留原文件", e)
         }

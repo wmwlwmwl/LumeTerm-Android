@@ -109,6 +109,17 @@ class LocalFileTreeTest {
             assertEquals("2", file.readText())
             assertFalse(first.exists())
             assertFalse(second.exists())
+
+            val noOverwrite = LocalFileTree.createTempOutput(root, "a.txt")
+            noOverwrite.writeText("3")
+            assertFailsWith<Exception> { LocalFileTree.commitTemp(noOverwrite, file, overwrite = false) }
+            assertEquals("2", file.readText())
+            assertFalse(noOverwrite.exists())
+
+            val fresh = LocalFileTree.createTempOutput(root, "b.txt")
+            fresh.writeText("new")
+            LocalFileTree.commitTemp(fresh, File(root, "b.txt"), overwrite = false)
+            assertEquals("new", File(root, "b.txt").readText())
         } finally {
             root.deleteRecursively()
         }

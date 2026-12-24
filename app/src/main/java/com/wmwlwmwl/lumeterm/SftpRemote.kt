@@ -32,8 +32,8 @@ data class RemoteEntry(
 
 data class RemoteStat(val size: Long, val modifiedAt: Long, val isDir: Boolean = false, val isLink: Boolean = false)
 
-private const val DEFAULT_FILE_PERMS = 0x1A4 // 0644
-private const val TEMP_FILE_PERMS = 0x180 // 0600
+private const val DEFAULT_FILE_PERMS = 0x180 // 0600，新文件保守权限
+private const val STAGING_DIR_PERMS = 0x1C0 // 0700
 
 class SftpRemote(
     private val store: LocalStore,
@@ -180,24 +180,38 @@ class SftpRemote(
         // 符号链接编辑：写到真实目标，避免 rename 把链接本身替换成普通文件
         val target = runCatching { ch.realpath(path) }.getOrDefault(path)
         val finalPerms = lstatOrNull(ch, target)?.permissions ?: DEFAULT_FILE_PERMS
-        val tempPath = "$target.lumeterm.${System.nanoTime()}.tmp"
         val monitor = progressMonitor({ false }) {}
+        var stagingDir: String? = null
+        var tempPath: String? = null
         try {
-            createRestrictedTemp(ch, tempPath, monitor)
-            ch.put(ByteArrayInputStream(bytes), quoteRemotePath(tempPath), monitor, ChannelSftp.OVERWRITE)
-            chmodOrFail(ch, tempPath, finalPerms, "无法保留原文件权限，已取消保存")
+            val created = createStagingTemp(ch, target, monitor)
+            val dir = created.first
+            val temp = created.second
+            stagingDir = dir
+            tempPath = temp
+            ch.put(ByteArrayInputStream(bytes), quoteRemotePath(temp), monitor, ChannelSftp.OVERWRITE)
+            chmodOrFail(ch, temp, finalPerms, "无法保留原文件权限，已取消保存")
             try {
-                ch.rename(quoteRemotePath(tempPath), quoteRemotePath(target))
+                ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
             } catch (e: Exception) {
                 throw replaceFailure(e)
             }
+            tempPath = null
+            runCatching { ch.rmdir(quoteRemotePath(dir)) }
+            stagingDir = null
         } catch (e: Exception) {
-            runCatching { ch.rm(quoteRemotePath(tempPath)) }
+            val dir = stagingDir
+            if (dir != null) cleanupStaging(ch, dir, tempPath ?: "$dir/data")
             throw e
         }
     }
 
-    suspend fun mkdir(path: String) = withChannel { ch -> ch.mkdir(path) }
+    suspend fun mkdir(path: String) = withChannel { ch ->
+        val name = path.substringAfterLast('/')
+        val parent = parentRemotePath(path)
+        val resolvedParent = runCatching { ch.realpath(parent) }.getOrDefault(parent)
+        ch.mkdir(joinRemotePath(resolvedParent, name))
+    }
 
     suspend fun mkdirs(path: String) = withChannel { ch -> ensureRemoteDirs(ch, path) }
 
@@ -216,30 +230,49 @@ class SftpRemote(
         openInput: () -> InputStream,
         cancelled: () -> Boolean,
         onProgress: (Long) -> Unit,
+        overwrite: Boolean = true,
     ) = withChannel { ch ->
         if (cancelled()) throw CancellationException("cancelled")
-        // 不跟随符号链接：上传覆盖同名链接时替换链接本身，不写到链接指向的位置
-        val existing = lstatOrNull(ch, remotePath)
-        if (existing?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：${remotePath.substringAfterLast('/')}")
+        // 允许已导航的父目录本身是符号链接（解析到实际目录），但拒绝覆盖同名链接或目录
+        val name = remotePath.substringAfterLast('/')
+        val parent = parentRemotePath(remotePath)
+        val resolvedParent = runCatching { ch.realpath(parent) }.getOrDefault(parent)
+        val target = joinRemotePath(resolvedParent, name)
+        val existing = lstatOrNull(ch, target)
+        if (existing?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：$name")
+        if (existing?.isDir == true) throw IOException("已存在同名文件夹：$name")
+        if (!overwrite && existing != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
         val finalPerms = existing?.permissions ?: DEFAULT_FILE_PERMS
-        val tempPath = "$remotePath.lumeterm.${System.nanoTime()}.tmp"
         val monitor = progressMonitor(cancelled, onProgress)
+        var stagingDir: String? = null
+        var tempPath: String? = null
         try {
-            createRestrictedTemp(ch, tempPath, monitor)
+            val created = createStagingTemp(ch, target, monitor)
+            val dir = created.first
+            val temp = created.second
+            stagingDir = dir
+            tempPath = temp
             if (cancelled()) throw CancellationException("cancelled")
             openInput().use { input ->
-                ch.put(input, quoteRemotePath(tempPath), monitor, ChannelSftp.OVERWRITE)
+                ch.put(input, quoteRemotePath(temp), monitor, ChannelSftp.OVERWRITE)
             }
             if (cancelled()) throw CancellationException("cancelled")
-            chmodOrFail(ch, tempPath, finalPerms, "无法保留原文件权限，已取消上传")
+            chmodOrFail(ch, temp, finalPerms, "无法保留原文件权限，已取消上传")
             if (cancelled()) throw CancellationException("cancelled")
+            if (!overwrite && lstatOrNull(ch, target) != null) {
+                throw IOException("目标在传输期间被创建，已取消覆盖：$name")
+            }
             try {
-                ch.rename(quoteRemotePath(tempPath), quoteRemotePath(remotePath))
+                ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
             } catch (e: Exception) {
                 throw replaceFailure(e)
             }
+            tempPath = null
+            runCatching { ch.rmdir(quoteRemotePath(dir)) }
+            stagingDir = null
         } catch (e: Exception) {
-            runCatching { ch.rm(quoteRemotePath(tempPath)) }
+            val dir = stagingDir
+            if (dir != null) cleanupStaging(ch, dir, tempPath ?: "$dir/data")
             if (cancelled()) throw CancellationException("cancelled")
             throw e
         }
@@ -284,10 +317,22 @@ class SftpRemote(
         if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) null else throw e
     }
 
-    /** 先以 0600 创建空临时文件再写入内容，避免服务器默认权限过宽时内容被其他用户读取 */
-    private fun createRestrictedTemp(ch: ChannelSftp, tempPath: String, monitor: SftpProgressMonitor) {
-        ch.put(ByteArrayInputStream(ByteArray(0)), quoteRemotePath(tempPath), monitor, ChannelSftp.OVERWRITE)
-        chmodOrFail(ch, tempPath, TEMP_FILE_PERMS, "无法设置临时文件权限，已取消操作")
+    /** 先建 0700 暂存目录再在其中写数据文件，避免内容在设置权限前被其他用户读取 */
+    private fun createStagingTemp(ch: ChannelSftp, targetPath: String, monitor: SftpProgressMonitor): Pair<String, String> {
+        val stagingDir = "$targetPath.lumeterm.${System.nanoTime()}.tmpdir"
+        ch.mkdir(stagingDir)
+        try {
+            chmodOrFail(ch, stagingDir, STAGING_DIR_PERMS, "无法设置暂存目录权限，已取消操作")
+        } catch (e: Exception) {
+            runCatching { ch.rmdir(quoteRemotePath(stagingDir)) }
+            throw e
+        }
+        return stagingDir to "$stagingDir/data"
+    }
+
+    private fun cleanupStaging(ch: ChannelSftp, stagingDir: String, tempPath: String) {
+        runCatching { ch.rm(quoteRemotePath(tempPath)) }
+        runCatching { ch.rmdir(quoteRemotePath(stagingDir)) }
     }
 
     private fun chmodOrFail(ch: ChannelSftp, path: String, perms: Int, message: String) {
@@ -299,16 +344,17 @@ class SftpRemote(
     }
 
     private fun ensureRemoteDirs(ch: ChannelSftp, path: String) {
-        val parts = path.trim('/').split('/').filter { it.isNotEmpty() }
-        var current = ""
-        for (part in parts) {
-            current += "/$part"
-            val attrs = lstatOrNull(ch, current)
-            when {
-                attrs == null -> ch.mkdir(current)
-                attrs.isLink -> throw IOException("目标文件夹是符号链接，已拒绝写入：$current")
-                !attrs.isDir -> throw IOException("已存在同名文件：$current")
-            }
+        val name = path.substringAfterLast('/')
+        if (name.isEmpty()) return
+        val parent = parentRemotePath(path)
+        val resolvedParent = runCatching { ch.realpath(parent) }.getOrDefault(parent)
+        if (lstatOrNull(ch, resolvedParent) == null) ensureRemoteDirs(ch, resolvedParent)
+        val target = joinRemotePath(resolvedParent, name)
+        val attrs = lstatOrNull(ch, target)
+        when {
+            attrs == null -> ch.mkdir(target)
+            attrs.isLink -> throw IOException("目标文件夹是符号链接，已拒绝写入：$name")
+            !attrs.isDir -> throw IOException("已存在同名文件：$name")
         }
     }
 

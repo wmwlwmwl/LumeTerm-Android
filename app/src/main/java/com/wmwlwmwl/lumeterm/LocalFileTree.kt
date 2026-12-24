@@ -5,6 +5,7 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 
 data class LocalEntry(
@@ -82,12 +83,16 @@ object LocalFileTree {
         return File.createTempFile(".$name.", ".lumeterm.tmp", dir)
     }
 
-    fun commitTemp(temp: File, target: File) {
+    fun commitTemp(temp: File, target: File, overwrite: Boolean = true) {
         val parent = target.parentFile ?: throw IOException("无法写入该目录")
         requireSafeChildName(target.name)
         if (temp.parentFile?.canonicalFile != parent.canonicalFile) throw IOException("临时文件位置不正确")
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：${target.name}")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")
+        if (!overwrite && Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            temp.delete()
+            throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}")
+        }
         try {
             Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         } catch (e: IOException) {

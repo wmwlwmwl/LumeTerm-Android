@@ -88,7 +88,9 @@ internal fun FileEditorScreen(
     var language by remember(target) { mutableStateOf<Language?>(null) }
 
     suspend fun loadFile() {
-        loading = true
+        // 已有内容时原地重新加载：失败也保留编辑器与未保存文本
+        val inPlace = decoded != null
+        if (!inPlace) loading = true
         loadError = null
         loadFatal = false
         saveError = null
@@ -124,10 +126,14 @@ internal fun FileEditorScreen(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            loadFatal = e is FileTooLargeException || e is UnsupportedTextFileException
-            loadError = context.userErrorText(e)
+            if (inPlace) {
+                message = context.userErrorText(e)
+            } else {
+                loadFatal = e is FileTooLargeException || e is UnsupportedTextFileException
+                loadError = context.userErrorText(e)
+            }
         } finally {
-            loading = false
+            if (!inPlace) loading = false
         }
     }
 
@@ -189,12 +195,15 @@ internal fun FileEditorScreen(
                     if (target.pane == Pane.Local) {
                         val file = File(target.path)
                         writeLocalTextFile(file, bytes)
-                        localStamp(file)
+                        // 写入已提交；只有文件戳与本次写入内容一致才作为已核验基线
+                        localStamp(file)?.takeIf { it.size == bytes.size.toLong() }
                     } else {
                         val r = remote ?: throw IOException("SFTP 未连接")
                         r.writeBytes(target.path, bytes)
-                        // 写入已提交；此后的状态查询失败不能当作保存失败
-                        runCatching { r.stat(target.path) }.getOrNull()?.let { FileStamp(it.size, it.modifiedAt) }
+                        // 写入已提交；此后的状态查询失败或大小不符不能当作保存失败，也不能当作已核验
+                        runCatching { r.stat(target.path) }.getOrNull()
+                            ?.takeIf { it.size == bytes.size.toLong() }
+                            ?.let { FileStamp(it.size, it.modifiedAt) }
                     }
                 }
                 if (conflictDetected) {
