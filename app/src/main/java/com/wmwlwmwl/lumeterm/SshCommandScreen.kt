@@ -133,19 +133,18 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         activeDialogs.toList().forEach { runCatching { it.dismiss() } }
         activeDialogs.clear()
     }
-    /** @return sessionId；已满返回 null（shell 未改回调，调用方决定留在页或断开） */
-    fun parkShellInBackground(currentShell: SshShellSession): String? {
+    /** @return 新条目；已满返回 null（shell 未改回调，调用方决定留在页或断开） */
+    fun parkShellInBackground(currentShell: SshShellSession): BackgroundSshSessions.Entry? {
         if (!BackgroundSshSessions.canAdd()) return null
-        val sessionId = BackgroundSshSessions.put(
-            conn,
-            currentShell,
-            synchronized(outputHistory) { ArrayList(outputHistory) },
-        ) ?: return null
+        // 直接把 outputHistory 交给后台当 transcript：换回调前后新旧回调写同一列表、同一把锁，
+        // 切换瞬间到达的输出不会漏进缝隙（复制一份就会漏）
+        val entry = BackgroundSshSessions.put(conn, currentShell, outputHistory) ?: return null
+        // 回调只认 entry：恢复交接后（读线程手里可能还握着旧回调）仍由 entry 转投前台，不丢块
+        currentShell.setOnOutput { bytes, _ -> entry.onOutput(bytes) }
         // 只捕获 applicationContext，避免 ::localFun 把整个 Composable 作用域钉进后台会话
         val appCtx = appContext
         currentShell.detachUi { id, args -> appCtx.getString(id, *args) }
-        currentShell.setOnOutput { bytes, _ -> BackgroundSshSessions.append(sessionId, bytes) }
-        return sessionId
+        return entry
     }
 
     var showShortcutBar by remember { mutableStateOf(true) }
@@ -197,8 +196,8 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     val detachToBackground = {
         val currentShell = shell
         if (currentShell != null && !connecting) {
-            val backgroundSessionId = parkShellInBackground(currentShell)
-            if (backgroundSessionId == null) {
+            val backgroundEntry = parkShellInBackground(currentShell)
+            if (backgroundEntry == null) {
                 // 已满：不离开页面，让用户先断旧会话
                 Toast.makeText(
                     context,
@@ -208,7 +207,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             } else {
                 detachedToBackground = true
                 dismissTrackedDialogs()
-                SshBackgroundService.start(context, backgroundSessionId)
+                SshBackgroundService.start(context, backgroundEntry.sessionId)
                 onBack()
             }
         }
@@ -545,9 +544,9 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             val currentShell = shell ?: stateRef.shell
             if (!detachedToBackground && !closingPage && currentShell != null && currentShell.isConnected) {
                 // 已连上才尝试挂后台；满了或握手中途则直接关掉，避免孤儿会话
-                val sessionId = parkShellInBackground(currentShell)
-                if (sessionId != null) {
-                    SshBackgroundService.start(context, sessionId)
+                val backgroundEntry = parkShellInBackground(currentShell)
+                if (backgroundEntry != null) {
+                    SshBackgroundService.start(context, backgroundEntry.sessionId)
                     detachedToBackground = true
                 } else {
                     currentShell.close()
@@ -578,13 +577,17 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             AppLog.i("Term", "restore background session=${backgroundEntry.sessionId}")
             restoredBackgroundSessionId = backgroundEntry.sessionId
             SshBackgroundService.release(context, backgroundEntry.sessionId)
-            outputHistory.clear()
-            synchronized(outputHistory) {
-                // 历史整体换成后台 transcript，必须重新补放
-                liveTerminal.set(null)
-                backgroundEntry.transcript.forEach { outputHistory.add(it) }
-            }
-            backgroundEntry.shell.setOnOutput { bytes, _ -> addLiveOutput(bytes) }
+            // 锁内交接：take 后到重绑前到达的块仍由 entry 接入，不在缝隙丢
+            backgroundEntry.handoff(
+                onHistory = { history ->
+                    synchronized(outputHistory) {
+                        outputHistory.clear()
+                        liveTerminal.set(null)
+                        history.forEach { outputHistory.add(it) }
+                    }
+                },
+                onLive = { bytes -> addLiveOutput(bytes) },
+            )
             shell = backgroundEntry.shell
             stateRef.shell = backgroundEntry.shell
             shellReady = true
@@ -594,14 +597,11 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         connecting = true
         shellReady = false
         AppLog.i("Term", "connecting ${sshConn.username}@${sshConn.host}:${sshConn.port}")
-        // 实时输出：只 append 到「当时」的 terminal，并给该 view 打标记，避免 history 再刷双份
+        // 实时输出：与历史补放共用同一把锁；liveTerminal 只在补放完成后置位
         val nextShell = SshShellSession(
             store = store,
             conn = sshConn,
-            onOutput = { bytes, _ ->
-                // 实时输出与历史补放共用同一把锁；liveTerminal 只在补放完成后置位
-                addLiveOutput(bytes)
-            },
+            onOutput = { bytes, _ -> addLiveOutput(bytes) },
             // 从一开始就用 applicationContext，避免会话在前台异常路径也钉住 Activity
             resolveText = { id, args -> appContext.getString(id, *args) },
             onStatus = { detail ->
@@ -692,13 +692,11 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         }
     }
 
-    // terminal 后挂载时把历史补放一次；之后实时输出直接走 addLiveOutput → liveTerminal
+    // 视图一挂载就接管输出，别等 shellReady：否则注册前到达的输出只能无限堆在 outputHistory
+    // （裁剪会丢前缀）。同一把锁内先补放历史前缀再置位；liveTerminal 已指向该 view 说明已补放过
     LaunchedEffect(terminal, shellReady) {
         val view = terminal ?: return@LaunchedEffect
         stateRef.terminal = view
-        if (!shellReady) return@LaunchedEffect
-        // 同一把锁内：liveTerminal 已指向该 view 说明它已补放过历史（重连复用同一 view），
-        // 否则同步写入模拟器（保证清屏/复制/导出立即包含恢复内容），裁剪已交付部分后再置位
         synchronized(outputHistory) {
             if (liveTerminal.get() !== view) {
                 val chunkCount = outputHistory.size

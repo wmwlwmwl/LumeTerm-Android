@@ -145,7 +145,7 @@ internal class SerializedShellIo {
 class SshShellSession(
     private val store: LocalStore,
     private val conn: Connection,
-    private var onOutput: (ByteArray, Int) -> Unit,
+    @Volatile private var onOutput: (ByteArray, Int) -> Unit,
     private var resolveText: (Int, Array<out Any>) -> String,
     private var onStatus: (String) -> Unit = {},
     confirmHostKey: suspend (HostKeyConfirm) -> HostKeyAction = { HostKeyAction.Cancel },
