@@ -349,9 +349,11 @@ class SftpRemote(
         if (lstatOrNull(ch, newPath) != null) throw IOException("已存在同名文件或文件夹：$newName")
         if (oldAttrs.isDir) {
             // 目录无法硬链接：先用 mkdir 原子占位，再 rename 覆盖自己的空目录占位；目标被他人替换时 rename 失败
+            val commitId = markPendingCommitBlocking(newPath, PENDING_SIDE_REMOTE)
             try {
                 ch.mkdir(newPath)
             } catch (e: SftpException) {
+                removePendingCommit(commitId)
                 if (lstatOrNull(ch, newPath) != null) throw IOException("已存在同名文件或文件夹：$newName", e)
                 throw e
             }
@@ -359,11 +361,17 @@ class SftpRemote(
                 ch.rename(quoteRemotePath(oldPath), quoteRemotePath(newPath))
             } catch (e: Exception) {
                 if (isServerRejection(e)) {
-                    runCatching { ch.rmdir(quoteRemotePath(newPath)) }
+                    if (runCatching { ch.rmdir(quoteRemotePath(newPath)) }.isSuccess) {
+                        removePendingCommit(commitId)
+                    } else {
+                        LocalStore.clearPendingCommitActive(commitId)
+                    }
                     throw e
                 }
+                LocalStore.clearPendingCommitActive(commitId)
                 throw IOException("重命名结果未知，新名称可能已创建，请核对：$newName", e)
             }
+            removePendingCommit(commitId)
         } else {
             // 文件：hardlink 原子不替换创建新名称；再把旧名称原子移到随机临时名并核对，避免删除并发保存的新版本
             // shortcut: 仅对不超过 1 MiB 的文件在副作用前读取并复核内容指纹；更大文件在修改名称前明确拒绝，避免普通重命名隐式下载整个文件

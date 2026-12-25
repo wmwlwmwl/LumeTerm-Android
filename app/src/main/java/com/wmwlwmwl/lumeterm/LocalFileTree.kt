@@ -537,10 +537,10 @@ object LocalFileTree {
                 Os.dup(fd)
             } catch (e: ErrnoException) {
                 runCatching { Os.close(fd) }
-                deleteTemp(temp, expectedKey)
                 if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-                    throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+                    throw PartialCommitException("目标已创建但内容未确认完整，已保留暂存文件 ${temp.name}，请核对后手动处理：${target.name}", e)
                 }
+                deleteTemp(temp, expectedKey)
                 throw IOException("无法替换文件，已保留原文件", e)
             }
             val createdStat = try {
@@ -548,10 +548,10 @@ object LocalFileTree {
             } catch (e: ErrnoException) {
                 runCatching { Os.close(fd) }
                 runCatching { Os.close(pin) }
-                deleteTemp(temp, expectedKey)
                 if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-                    throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+                    throw PartialCommitException("目标已创建但内容未确认完整，已保留暂存文件 ${temp.name}，请核对后手动处理：${target.name}", e)
                 }
+                deleteTemp(temp, expectedKey)
                 throw IOException("无法替换文件，已保留原文件", e)
             }
             try {
@@ -577,10 +577,10 @@ object LocalFileTree {
             } catch (e: Exception) {
                 runCatching { Os.close(fd) }
                 runCatching { Os.close(pin) }
-                deleteTemp(temp, expectedKey)
                 if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-                    throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+                    throw PartialCommitException("目标已创建但内容未确认完整，已保留暂存文件 ${temp.name}，请核对后手动处理：${target.name}", e)
                 }
+                deleteTemp(temp, expectedKey)
                 throw IOException("无法替换文件，已保留原文件", e)
             }
             if (tempMode != null) runCatching { Os.fchmod(fd, tempMode) }
@@ -588,8 +588,7 @@ object LocalFileTree {
                 Os.close(fd)
             } catch (e: ErrnoException) {
                 runCatching { Os.close(pin) }
-                deleteTemp(temp, expectedKey)
-                throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+                throw PartialCommitException("目标已创建但内容未确认完整，已保留暂存文件 ${temp.name}，请核对后手动处理：${target.name}", e)
             }
             val current = runCatching { Os.lstat(target.path) }.getOrNull()
             val stillOurs = current != null &&
@@ -610,10 +609,10 @@ object LocalFileTree {
             deleteTemp(temp, expectedKey)
             throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
         } catch (e: IOException) {
-            deleteTemp(temp, expectedKey)
             if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-                throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+                throw PartialCommitException("目标已创建但内容未确认完整，已保留暂存文件 ${temp.name}，请核对后手动处理：${target.name}", e)
             }
+            deleteTemp(temp, expectedKey)
             throw IOException("无法替换文件，已保留原文件", e)
         }
         deleteTemp(temp, expectedKey)

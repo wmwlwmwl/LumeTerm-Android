@@ -502,6 +502,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         var tempKey: Any? = null
         var tempOutput: TempOutput? = null
         var committed = false
+        var keepTemp = false
         var commitId: String? = null
         try {
             withContext(Dispatchers.IO) { LocalFileTree.requireSameDirectory(dir, dirKey) }
@@ -545,6 +546,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         )
                     }
                 } catch (e: PartialCommitException) {
+                    keepTemp = true
                     throw e
                 } catch (e: Exception) {
                     // 明确未提交（冲突/目标为链接或目录/临时文件被替换/移动失败）：只清理本次记录
@@ -561,7 +563,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             }
         } finally {
             val created = temp
-            if (!committed && created != null) {
+            if (!committed && !keepTemp && created != null) {
                 // 取消或失败时仅在临时文件仍属于本次创建时删除，避免误删被替换后的文件
                 withContext(NonCancellable + Dispatchers.IO) { LocalFileTree.deleteTempIfOwned(created, tempKey) }
             }
