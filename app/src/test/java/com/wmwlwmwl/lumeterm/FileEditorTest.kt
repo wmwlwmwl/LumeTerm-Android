@@ -3,6 +3,7 @@ package com.wmwlwmwl.lumeterm
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -121,11 +122,27 @@ class FileEditorTest {
             val target = File(dir, "real.txt").apply { writeText("old") }
             val link = File(dir, "link.txt")
             val created = runCatching { Files.createSymbolicLink(link.toPath(), target.toPath()) }.isSuccess
-            if (created) {
-                writeLocalTextFile(link, "new".toByteArray())
-                assertEquals("new", target.readText())
-                assertTrue(Files.isSymbolicLink(link.toPath()))
-            }
+            assumeTrue("当前环境不支持创建符号链接", created)
+            writeLocalTextFile(link, "new".toByteArray())
+            assertEquals("new", target.readText())
+            assertTrue(Files.isSymbolicLink(link.toPath()))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun keepsDanglingSymlinkWhenTargetCannotBeResolved() {
+        val dir = Files.createTempDirectory("lumeterm-editor-dangling").toFile()
+        try {
+            val link = File(dir, "link.txt")
+            val created = runCatching {
+                Files.createSymbolicLink(link.toPath(), File(dir, "missing.txt").toPath())
+            }.isSuccess
+            assumeTrue("当前环境不支持创建符号链接", created)
+            assertFailsWith<IOException> { writeLocalTextFile(link, "new".toByteArray()) }
+            assertTrue(Files.isSymbolicLink(link.toPath()))
+            assertFalse(File(dir, "missing.txt").exists())
         } finally {
             dir.deleteRecursively()
         }

@@ -69,6 +69,23 @@ class SftpFileManagerLogicTest {
     }
 
     @Test
+    fun keepsStagingDirNameShortInTargetParent() {
+        val longName = "a".repeat(250)
+        val target = "/home/user/$longName"
+        val staging = stagingDirName(target, 123456789L, "0123456789abcdef")
+        assertEquals("/home/user", parentRemotePath(staging))
+        val component = staging.substringAfterLast('/')
+        assertTrue(component.length <= 255, "component too long: ${component.length}")
+        assertTrue(component.startsWith(".lumeterm-123456789-0123456789abcdef"), component)
+    }
+
+    @Test
+    fun jschExposesPosixRenameFlagForNoReplaceCommit() {
+        val field = com.jcraft.jsch.ChannelSftp::class.java.getDeclaredField("extension_posix_rename")
+        assertEquals(Boolean::class.javaPrimitiveType, field.type)
+    }
+
+    @Test
     fun distinguishesReplaceFailures() {
         val rejected = replaceFailure(com.jcraft.jsch.SftpException(4, "Failure"))
         assertTrue(rejected.message.orEmpty().contains("已保留原文件"), rejected.message)

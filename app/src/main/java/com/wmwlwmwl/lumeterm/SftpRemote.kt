@@ -14,6 +14,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.SecureRandom
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -179,17 +180,20 @@ class SftpRemote(
     suspend fun writeBytes(path: String, bytes: ByteArray) = withChannel { ch ->
         // 符号链接编辑：写到真实目标，避免 rename 把链接本身替换成普通文件
         val target = runCatching { ch.realpath(path) }.getOrDefault(path)
-        val finalPerms = lstatOrNull(ch, target)?.permissions ?: DEFAULT_FILE_PERMS
         val monitor = progressMonitor({ false }) {}
         var stagingDir: String? = null
         var tempPath: String? = null
         try {
-            val created = createStagingTemp(ch, target, monitor)
+            val created = createStagingTemp(ch, target)
             val dir = created.first
             val temp = created.second
             stagingDir = dir
             tempPath = temp
             ch.put(ByteArrayInputStream(bytes), quoteRemotePath(temp), monitor, ChannelSftp.OVERWRITE)
+            // 写入后重读目标权限，避免恢复所有者在保存期间收紧的权限
+            val latest = lstatOrNull(ch, target)
+            if (latest?.isLink == true || latest?.isDir == true) throw IOException("目标已变为符号链接或文件夹，已取消保存")
+            val finalPerms = latest?.permissions ?: DEFAULT_FILE_PERMS
             chmodOrFail(ch, temp, finalPerms, "无法保留原文件权限，已取消保存")
             try {
                 ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
@@ -201,7 +205,8 @@ class SftpRemote(
             stagingDir = null
         } catch (e: Exception) {
             val dir = stagingDir
-            if (dir != null) cleanupStaging(ch, dir, tempPath ?: "$dir/data")
+            val temp = tempPath
+            if (dir != null && temp != null) cleanupStaging(ch, dir, temp)
             throw e
         }
     }
@@ -242,12 +247,12 @@ class SftpRemote(
         if (existing?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：$name")
         if (existing?.isDir == true) throw IOException("已存在同名文件夹：$name")
         if (!overwrite && existing != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
-        val finalPerms = existing?.permissions ?: DEFAULT_FILE_PERMS
         val monitor = progressMonitor(cancelled, onProgress)
         var stagingDir: String? = null
         var tempPath: String? = null
+        var commitAttempted = false
         try {
-            val created = createStagingTemp(ch, target, monitor)
+            val created = createStagingTemp(ch, target)
             val dir = created.first
             val temp = created.second
             stagingDir = dir
@@ -257,14 +262,27 @@ class SftpRemote(
                 ch.put(input, quoteRemotePath(temp), monitor, ChannelSftp.OVERWRITE)
             }
             if (cancelled()) throw CancellationException("cancelled")
+            // 写入后重读目标权限，避免恢复所有者在传输期间收紧的权限
+            val latest = lstatOrNull(ch, target)
+            if (latest?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：$name")
+            if (latest?.isDir == true) throw IOException("已存在同名文件夹：$name")
+            if (!overwrite && latest != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
+            val finalPerms = latest?.permissions ?: DEFAULT_FILE_PERMS
             chmodOrFail(ch, temp, finalPerms, "无法保留原文件权限，已取消上传")
             if (cancelled()) throw CancellationException("cancelled")
-            if (!overwrite && lstatOrNull(ch, target) != null) {
-                throw IOException("目标在传输期间被创建，已取消覆盖：$name")
-            }
+            commitAttempted = true
             try {
-                ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
+                if (overwrite) {
+                    ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
+                } else {
+                    renameNoReplace(ch, temp, target)
+                }
             } catch (e: Exception) {
+                if (e is IOException) throw e
+                val targetExists = runCatching { lstatOrNull(ch, target) }.getOrNull() != null
+                if (!overwrite && targetExists) {
+                    throw IOException("目标在传输期间被创建，已取消覆盖：$name", e)
+                }
                 throw replaceFailure(e)
             }
             tempPath = null
@@ -272,8 +290,10 @@ class SftpRemote(
             stagingDir = null
         } catch (e: Exception) {
             val dir = stagingDir
-            if (dir != null) cleanupStaging(ch, dir, tempPath ?: "$dir/data")
-            if (cancelled()) throw CancellationException("cancelled")
+            val temp = tempPath
+            if (dir != null && temp != null) cleanupStaging(ch, dir, temp)
+            // 提交已发出后即使收到取消请求，也必须把结果（成功/未知/失败）交给调用方，不能改抛取消
+            if (cancelled() && !commitAttempted) throw CancellationException("cancelled")
             throw e
         }
     }
@@ -317,9 +337,9 @@ class SftpRemote(
         if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) null else throw e
     }
 
-    /** 先建 0700 暂存目录再在其中写数据文件，避免内容在设置权限前被其他用户读取 */
-    private fun createStagingTemp(ch: ChannelSftp, targetPath: String, monitor: SftpProgressMonitor): Pair<String, String> {
-        val stagingDir = "$targetPath.lumeterm.${System.nanoTime()}.tmpdir"
+    /** 先建 0700 暂存目录再在其中写随机名数据文件，避免内容在设置权限前被其他用户读取或抢占固定文件名 */
+    private fun createStagingTemp(ch: ChannelSftp, targetPath: String): Pair<String, String> {
+        val stagingDir = stagingDirName(targetPath, System.nanoTime(), randomHex(8))
         ch.mkdir(stagingDir)
         try {
             chmodOrFail(ch, stagingDir, STAGING_DIR_PERMS, "无法设置暂存目录权限，已取消操作")
@@ -327,7 +347,31 @@ class SftpRemote(
             runCatching { ch.rmdir(quoteRemotePath(stagingDir)) }
             throw e
         }
-        return stagingDir to "$stagingDir/data"
+        return stagingDir to joinRemotePath(stagingDir, "d${randomHex(8)}")
+    }
+
+    /**
+     * 禁止覆盖提交：临时关闭 JSch 的 posix-rename 扩展，改发标准 SSH_FXP_RENAME。
+     * OpenSSH 的标准 rename 用 link+unlink 实现，目标已存在时原子失败，不会替换目标。
+     * shortcut: 依赖 JSch 私有字段 extension_posix_rename（proguard 已 keep）；反射失败时退回 lstat 检查后 rename
+     */
+    private fun renameNoReplace(ch: ChannelSftp, temp: String, target: String) {
+        val field = runCatching {
+            ChannelSftp::class.java.getDeclaredField("extension_posix_rename").apply { isAccessible = true }
+        }.getOrNull()
+        val previous = field?.let { runCatching { it.getBoolean(ch) }.getOrNull() }
+        if (field != null && previous != null && runCatching { field.setBoolean(ch, false) }.isSuccess) {
+            try {
+                ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
+                return
+            } finally {
+                runCatching { field.setBoolean(ch, previous) }
+            }
+        }
+        if (lstatOrNull(ch, target) != null) {
+            throw IOException("目标在传输期间被创建，已取消覆盖：${target.substringAfterLast('/')}")
+        }
+        ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
     }
 
     private fun cleanupStaging(ch: ChannelSftp, stagingDir: String, tempPath: String) {
@@ -395,6 +439,18 @@ internal fun joinRemotePath(dir: String, name: String): String {
     if (dir.isEmpty() || dir == "/") return "/$name"
     return dir.trimEnd('/') + "/" + name
 }
+
+private val stagingRandom = SecureRandom()
+
+private fun randomHex(byteCount: Int): String {
+    val bytes = ByteArray(byteCount)
+    stagingRandom.nextBytes(bytes)
+    return bytes.joinToString("") { String.format(Locale.US, "%02x", it) }
+}
+
+/** 暂存目录放在目标父目录下，固定短名，避免目标基名接近 255 字节时 mkdir 失败 */
+internal fun stagingDirName(targetPath: String, nanoTime: Long, randomHex: String): String =
+    joinRemotePath(parentRemotePath(targetPath), ".lumeterm-$nanoTime-$randomHex.tmpdir")
 
 /** JSch 的 ls/stat/lstat/rename/rm/rmdir/chmod/put 会把路径当通配符并去掉反斜杠转义，字面路径需先转义 */
 internal fun quoteRemotePath(path: String): String = buildString(path.length) {

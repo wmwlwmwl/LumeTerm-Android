@@ -78,6 +78,7 @@ internal fun FileEditorScreen(
     var stampUnverified by remember(target) { mutableStateOf(false) }
     var dirty by remember(target) { mutableStateOf(false) }
     var saving by remember(target) { mutableStateOf(false) }
+    var reloading by remember(target) { mutableStateOf(false) }
     var saveError by remember(target) { mutableStateOf<String?>(null) }
     var conflict by remember(target) { mutableStateOf(false) }
     var closeAfterSave by remember(target) { mutableStateOf(false) }
@@ -90,7 +91,7 @@ internal fun FileEditorScreen(
     suspend fun loadFile() {
         // 已有内容时原地重新加载：失败也保留编辑器与未保存文本
         val inPlace = decoded != null
-        if (!inPlace) loading = true
+        if (!inPlace) loading = true else reloading = true
         loadError = null
         loadFatal = false
         saveError = null
@@ -133,8 +134,14 @@ internal fun FileEditorScreen(
                 loadError = context.userErrorText(e)
             }
         } finally {
-            if (!inPlace) loading = false
+            if (!inPlace) loading = false else reloading = false
         }
+    }
+
+    fun startReload() {
+        if (saving || reloading) return
+        reloading = true
+        scope.launch { loadFile() }
     }
 
     LaunchedEffect(target) { loadFile() }
@@ -165,7 +172,7 @@ internal fun FileEditorScreen(
     fun save(force: Boolean = false, closeAfter: Boolean = false) {
         val d = decoded ?: return
         val editor = editorRef.value ?: return
-        if (saving) return
+        if (saving || reloading) return
         if (!force && stampUnverified) {
             closeAfterSave = closeAfter
             conflict = true
@@ -266,7 +273,7 @@ internal fun FileEditorScreen(
             subtitle = target.path,
             onBack = { requestBack() },
             actions = {
-                LuminPrimaryButton(onClick = { save() }, enabled = decoded != null && !saving) {
+                LuminPrimaryButton(onClick = { save() }, enabled = decoded != null && !saving && !reloading) {
                     Text(stringResource(if (saving) R.string.editor_saving else R.string.editor_save))
                 }
             },
@@ -339,7 +346,7 @@ internal fun FileEditorScreen(
                             setLineNumberEnabled(true)
                             setHighlightCurrentLine(true)
                             setHighlightBracketPair(true)
-                            setEditable(true)
+                            setEditable(!reloading)
                             setScalable(true)
                             setColorScheme(colorScheme ?: fallbackScheme)
                             language?.let { setEditorLanguage(it) }
@@ -353,6 +360,7 @@ internal fun FileEditorScreen(
                     },
                     update = { editor ->
                         editorRef.value = editor
+                        if (editor.isEditable != !reloading) editor.setEditable(!reloading)
                         val scheme = colorScheme ?: fallbackScheme
                         if (editor.colorScheme !== scheme) {
                             runCatching { editor.setColorScheme(scheme) }
@@ -412,7 +420,7 @@ internal fun FileEditorScreen(
                             modifier = Modifier.weight(1f),
                         ) { Text(stringResource(R.string.cancel)) }
                         LuminSecondaryButton(
-                            onClick = { conflict = false; scope.launch { loadFile() } },
+                            onClick = { conflict = false; startReload() },
                             modifier = Modifier.weight(1f),
                         ) { Text(stringResource(R.string.editor_reload)) }
                         LuminPrimaryButton(

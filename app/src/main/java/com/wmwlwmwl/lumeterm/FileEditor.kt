@@ -202,7 +202,8 @@ fun localStamp(file: File): FileStamp? =
 fun writeLocalTextFile(file: File, bytes: ByteArray) {
     // 符号链接编辑：写到真实目标，避免 rename 把链接本身替换成普通文件
     val target = if (Files.isSymbolicLink(file.toPath())) {
-        runCatching { file.toPath().toRealPath().toFile() }.getOrDefault(file)
+        runCatching { file.toPath().toRealPath().toFile() }
+            .getOrElse { throw IOException("无法解析符号链接目标，已保留原文件", it) }
     } else {
         file
     }

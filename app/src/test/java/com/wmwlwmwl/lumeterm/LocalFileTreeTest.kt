@@ -2,6 +2,7 @@ package com.wmwlwmwl.lumeterm
 
 import java.io.File
 import java.nio.file.Files
+import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -70,16 +71,33 @@ class LocalFileTreeTest {
         try {
             val link = File(root, "link")
             val created = runCatching { Files.createSymbolicLink(link.toPath(), outside.toPath()) }.isSuccess
-            if (created) {
-                assertFailsWith<Exception> { LocalFileTree.ensureDir(root, "link") }
-                assertFailsWith<Exception> { LocalFileTree.createTempOutput(root, "link") }
-                val temp = File(root, "t.tmp").apply { writeText("x") }
-                assertFailsWith<Exception> { LocalFileTree.commitTemp(temp, link) }
-                assertTrue(temp.exists())
-            }
+            assumeTrue("当前环境不支持创建符号链接", created)
+            assertFailsWith<Exception> { LocalFileTree.ensureDir(root, "link") }
+            assertFailsWith<Exception> { LocalFileTree.createTempOutput(root, "link") }
+            val temp = File(root, "t.tmp").apply { writeText("x") }
+            assertFailsWith<Exception> { LocalFileTree.commitTemp(temp, link) }
+            assertTrue(temp.exists())
+            assertFailsWith<Exception> { LocalFileTree.list(link) }
+            val fileLink = File(root, "file-link.txt")
+            Files.createSymbolicLink(fileLink.toPath(), File(outside, "secret.txt").toPath())
+            File(outside, "secret.txt").writeText("secret")
+            assertFailsWith<Exception> { LocalFileTree.openInput(fileLink).use { it.readBytes() } }
         } finally {
             root.deleteRecursively()
             outside.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun opensRegularFilesWithoutFollowingLinks() {
+        val root = Files.createTempDirectory("lumeterm-local-open").toFile()
+        try {
+            val file = File(root, "a.txt").apply { writeText("hello") }
+            LocalFileTree.openInput(file).use { input ->
+                assertEquals("hello", input.readBytes().decodeToString())
+            }
+        } finally {
+            root.deleteRecursively()
         }
     }
 

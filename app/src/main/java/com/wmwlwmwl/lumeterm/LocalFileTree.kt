@@ -1,12 +1,12 @@
 package com.wmwlwmwl.lumeterm
 
 import java.io.File
-import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 
 data class LocalEntry(
     val path: String,
@@ -19,6 +19,7 @@ data class LocalEntry(
 
 object LocalFileTree {
     fun list(dir: File): List<LocalEntry> {
+        if (Files.isSymbolicLink(dir.toPath())) throw IOException("不支持符号链接目录：${dir.name}")
         val children = dir.listFiles() ?: throw IOException("无法读取目录：${dir.absolutePath}")
         return sortLocalEntries(
             children.map { file ->
@@ -74,7 +75,8 @@ object LocalFileTree {
         if (!file.delete()) throw IOException("删除失败")
     }
 
-    fun openInput(file: File): InputStream = FileInputStream(file)
+    fun openInput(file: File): InputStream =
+        Files.newInputStream(file.toPath(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
 
     fun createTempOutput(dir: File, name: String): File {
         val target = File(dir, requireSafeChildName(name))
@@ -89,9 +91,26 @@ object LocalFileTree {
         if (temp.parentFile?.canonicalFile != parent.canonicalFile) throw IOException("临时文件位置不正确")
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：${target.name}")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")
-        if (!overwrite && Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-            temp.delete()
-            throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}")
+        if (!overwrite) {
+            // 独占创建占位文件（O_EXCL）原子占用目标名，再原子替换自己的占位，避免覆盖并发创建的目标
+            val created = try {
+                target.createNewFile()
+            } catch (e: IOException) {
+                temp.delete()
+                throw IOException("无法替换文件，已保留原文件", e)
+            }
+            if (!created) {
+                temp.delete()
+                throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}")
+            }
+            try {
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (e: IOException) {
+                target.delete()
+                temp.delete()
+                throw IOException("无法替换文件，已保留原文件", e)
+            }
+            return
         }
         try {
             Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)

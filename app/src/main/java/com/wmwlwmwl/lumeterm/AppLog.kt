@@ -137,13 +137,25 @@ object AppLog {
         }
     }
 
-    /** 崩溃时同步落盘：进程即将退出，不能走异步队列 */
+    /** 崩溃时同步落盘：进程即将退出，不能走异步队列；只写异常类型与栈帧，不写可能含用户数据的消息 */
     fun crash(tag: String, msg: String, err: Throwable) {
         if (!enabled.get()) return
         val file = logFile ?: return
         runCatching {
             val at = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
-            file.appendText("$at E/$tag: $msg\n${err.stackTraceToString()}\n")
+            file.appendText("$at E/$tag: $msg\n${sanitizedTrace(err)}\n")
+        }
+    }
+
+    private fun sanitizedTrace(err: Throwable): String = buildString {
+        var current: Throwable? = err
+        var depth = 0
+        while (current != null && depth < 5) {
+            if (depth > 0) append("Caused by: ")
+            append(current.javaClass.name).append('\n')
+            for (frame in current.stackTrace) append("    at ").append(frame).append('\n')
+            current = current.cause
+            depth++
         }
     }
 

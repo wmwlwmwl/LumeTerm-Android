@@ -509,14 +509,14 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         }
         scope.launch {
             val existing = try {
-                targets.mapNotNull { (entry, path) -> r.lstat(path)?.let { entry to it } }
+                targets.mapNotNull { (entry, path) -> r.lstat(path)?.let { Triple(entry, path, it) } }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 message = context.getString(R.string.sftp_operation_failed, context.userErrorText(e))
                 return@launch
             }
-            val linkTarget = existing.firstOrNull { it.second.isLink }
+            val linkTarget = existing.firstOrNull { it.third.isLink }
             if (linkTarget != null) {
                 message = context.getString(
                     R.string.sftp_operation_failed,
@@ -524,12 +524,12 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 )
                 return@launch
             }
-            existingTargets = existing.map { (entry, _) -> joinRemotePath(remotePath, sanitizeRemoteChildName(entry.name)) }.toSet()
+            existingTargets = existing.map { it.second }.toSet()
             if (existing.isNotEmpty()) {
                 pendingOverwrite = OverwritePrompt(
                     name = existing.first().first.name,
                     count = existing.size,
-                    hasDir = existing.any { it.second.isDir },
+                    hasDir = existing.any { it.third.isDir },
                     proceed = proceed,
                 )
             } else {
