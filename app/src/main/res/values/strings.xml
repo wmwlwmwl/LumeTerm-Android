@@ -501,6 +501,15 @@
     <string name="editor_save">保存</string>
     <string name="editor_saving">保存中…</string>
     <string name="editor_reloading">正在重新加载，请稍候</string>
+    <string name="editor_error_too_large">文件过大，暂不支持编辑</string>
+    <string name="editor_error_unsupported">不支持编辑该文件（二进制或编码无法识别）</string>
+    <string name="editor_error_not_found">文件不存在</string>
+    <string name="editor_error_changed">文件在读取过程中被修改，请重试</string>
+    <string name="editor_error_symlink">无法解析符号链接目标，已保留原文件</string>
+    <string name="editor_error_replace_failed">无法替换文件，已保留原文件</string>
+    <string name="editor_error_write_dir">无法写入该目录</string>
+    <string name="editor_error_unencodable">当前编码无法保存部分字符</string>
+    <string name="editor_too_large_to_save">文件超过 2 MB，无法保存</string>
     <string name="editor_loading">加载中…</string>
     <string name="editor_saved">已保存</string>
     <string name="editor_saved_with_new_edits">已保存，但保存期间有新修改</string>

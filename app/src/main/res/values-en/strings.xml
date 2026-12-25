@@ -500,6 +500,15 @@ Local data is unaffected.</string>
     <string name="editor_save">Save</string>
     <string name="editor_saving">Saving…</string>
     <string name="editor_reloading">Reloading, please wait</string>
+    <string name="editor_error_too_large">File is too large to edit</string>
+    <string name="editor_error_unsupported">This file cannot be edited (binary or unrecognized encoding)</string>
+    <string name="editor_error_not_found">File not found</string>
+    <string name="editor_error_changed">The file changed while reading; please retry</string>
+    <string name="editor_error_symlink">Cannot resolve the symlink target; the original file was kept</string>
+    <string name="editor_error_replace_failed">Could not replace the file; the original was kept</string>
+    <string name="editor_error_write_dir">Cannot write to this directory</string>
+    <string name="editor_error_unencodable">Some characters cannot be saved with the current encoding</string>
+    <string name="editor_too_large_to_save">File exceeds 2 MB and cannot be saved</string>
     <string name="editor_loading">Loading…</string>
     <string name="editor_saved">Saved</string>
     <string name="editor_saved_with_new_edits">Saved, but there are newer edits</string>

@@ -34,7 +34,6 @@ data class RemoteEntry(
 data class RemoteStat(val size: Long, val modifiedAt: Long, val isDir: Boolean = false, val isLink: Boolean = false)
 
 private const val DEFAULT_FILE_PERMS = 0x180 // 0600，新文件保守权限
-private const val OWNER_PERMS_MASK = 0x1C0 // 0700，替换时只保留所有者权限位，避免恢复组/其他用户的旧权限
 private const val STAGING_DIR_PERMS = 0x1C0 // 0700
 
 class SftpRemote(
@@ -48,6 +47,7 @@ class SftpRemote(
     private val mutex = Mutex()
     private val lifecycleLock = Any()
     private val closed = AtomicBoolean(false)
+    private val pendingIdentity = pendingCommitIdentity(conn)
 
     private fun text(id: Int, vararg args: Any): String = resolveText(id, args)
 
@@ -191,19 +191,24 @@ class SftpRemote(
             stagingDir = dir
             tempPath = temp
             ch.put(ByteArrayInputStream(bytes), quoteRemotePath(temp), monitor, ChannelSftp.OVERWRITE)
-            // 写入后重读目标权限，只保留所有者权限位，避免恢复所有者在保存期间收紧的共享权限
+            // 写入后重读目标权限，保留原有访问语义；提交前再复核，权限被并发修改则中止
             val latest = lstatOrNull(ch, target)
-            if (latest?.isLink == true || latest?.isDir == true) throw IOException("目标已变为符号链接或文件夹，已取消保存")
-            val finalPerms = (latest?.permissions ?: DEFAULT_FILE_PERMS) and OWNER_PERMS_MASK
+            if (latest == null) throw IOException("目标文件不存在，已取消保存")
+            if (latest.isLink || latest.isDir) throw IOException("目标已变为符号链接或文件夹，已取消保存")
+            val finalPerms = latest.permissions
             chmodOrFail(ch, temp, finalPerms, "无法保留原文件权限，已取消保存")
-            markPendingCommit(target)
+            // shortcut: SFTP 无法原子地按当前权限替换，提交前复核权限；复核与 rename 之间被修改仍有极小窗口
+            val beforeCommit = lstatOrNull(ch, target)
+            if (beforeCommit == null || beforeCommit.isLink || beforeCommit.isDir || beforeCommit.permissions != finalPerms) {
+                throw IOException("目标在保存期间发生变化，已取消保存，请重试")
+            }
+            markPendingCommitBlocking(target)
             try {
                 ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
             } catch (e: Exception) {
-                if (isServerRejection(e)) clearPendingCommit()
+                if (isServerRejection(e)) removePendingCommit(target)
                 throw replaceFailure(e)
             }
-            clearPendingCommit()
             tempPath = null
             runCatching { ch.rmdir(quoteRemotePath(dir)) }
             stagingDir = null
@@ -225,6 +230,8 @@ class SftpRemote(
     suspend fun mkdirs(path: String, exclusive: Boolean = false) = withChannel { ch ->
         ensureRemoteDirs(ch, path, exclusive)
     }
+
+    suspend fun verifyDirectory(path: String) = withChannel { ch -> requireRemoteDir(ch, path) }
 
     suspend fun rename(oldPath: String, newPath: String) = withChannel { ch ->
         ch.rename(quoteRemotePath(oldPath), quoteRemotePath(newPath))
@@ -269,16 +276,24 @@ class SftpRemote(
                 ch.put(input, quoteRemotePath(temp), monitor, ChannelSftp.OVERWRITE)
             }
             if (cancelled()) throw CancellationException("cancelled")
-            // 写入后重读目标权限，只保留所有者权限位，避免恢复所有者在传输期间收紧的共享权限
+            // 写入后重读目标权限，保留原有访问语义；提交前再复核，权限被并发修改则中止
             val latest = lstatOrNull(ch, target)
             if (latest?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：$name")
             if (latest?.isDir == true) throw IOException("已存在同名文件夹：$name")
             if (!overwrite && latest != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
-            val finalPerms = (latest?.permissions ?: DEFAULT_FILE_PERMS) and OWNER_PERMS_MASK
+            val finalPerms = latest?.permissions ?: DEFAULT_FILE_PERMS
             chmodOrFail(ch, temp, finalPerms, "无法保留原文件权限，已取消上传")
             if (cancelled()) throw CancellationException("cancelled")
+            // shortcut: SFTP 无法原子地按当前权限替换，提交前复核权限；复核与提交之间被修改仍有极小窗口
+            val beforeCommit = lstatOrNull(ch, target)
+            if (beforeCommit?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：$name")
+            if (beforeCommit?.isDir == true) throw IOException("已存在同名文件夹：$name")
+            if (!overwrite && beforeCommit != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
+            if (beforeCommit?.permissions != latest?.permissions) {
+                throw IOException("目标在传输期间发生变化，已取消上传，请重试")
+            }
+            markPendingCommitBlocking(target)
             commitAttempted = true
-            markPendingCommit(target)
             try {
                 if (overwrite) {
                     ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
@@ -288,7 +303,7 @@ class SftpRemote(
                 }
             } catch (e: Exception) {
                 val rejected = isServerRejection(e)
-                if (rejected) clearPendingCommit()
+                if (rejected) removePendingCommit(target)
                 if (!overwrite && rejected) {
                     val targetExists = runCatching { lstatOrNull(ch, target) }.getOrNull() != null
                     if (targetExists) throw IOException("目标在传输期间被创建，已取消覆盖：$name", e)
@@ -296,7 +311,7 @@ class SftpRemote(
                 }
                 throw replaceFailure(e)
             }
-            clearPendingCommit()
+            // 成功后保留待确认记录，由页面收到结果后调用 acknowledgeCommit 清除
             if (!overwrite) {
                 // 只有删除成功才清除待清理路径；失败时保留提交成功状态并提示遗留的暂存文件
                 if (runCatching { ch.rm(quoteRemotePath(temp)) }.isSuccess) {
@@ -407,12 +422,21 @@ class SftpRemote(
         }
     }
 
-    private fun markPendingCommit(target: String) {
-        runCatching { store.savePendingCommit(conn.id, target) }
+    suspend fun markPendingCommit(target: String) = withContext(Dispatchers.IO) {
+        markPendingCommitBlocking(target)
     }
 
-    private fun clearPendingCommit() {
-        runCatching { store.savePendingCommit(conn.id, null) }
+    suspend fun acknowledgeCommit(target: String) = withContext(Dispatchers.IO) {
+        removePendingCommit(target)
+    }
+
+    private fun markPendingCommitBlocking(target: String) {
+        val saved = runCatching { store.addPendingCommit(pendingIdentity, target) }.getOrDefault(false)
+        if (!saved) throw IOException("无法记录待确认提交，已取消操作")
+    }
+
+    private fun removePendingCommit(target: String) {
+        runCatching { store.removePendingCommit(pendingIdentity, target) }
     }
 
     private fun deleteRecursive(ch: ChannelSftp, path: String) {
@@ -438,7 +462,7 @@ class SftpRemote(
     private fun requireRemoteDir(ch: ChannelSftp, path: String) {
         val attrs = ch.lstat(quoteRemotePath(path))
         if (attrs.isLink || !attrs.isDir) {
-            throw IOException("目录在删除过程中发生变化，已中止删除：${path.substringAfterLast('/')}")
+            throw IOException("目录在操作过程中发生变化，已中止：${path.substringAfterLast('/')}")
         }
     }
 
@@ -457,6 +481,9 @@ class SftpRemote(
         override fun end() {}
     }
 }
+
+/** 待确认提交按原 SSH 主机、端口与账号归属，不随可编辑的连接配置 ID 变化 */
+internal fun pendingCommitIdentity(conn: Connection): String = "${conn.host}:${conn.port}:${conn.username}"
 
 internal fun joinRemotePath(dir: String, name: String): String {
     if (dir.isEmpty() || dir == "/") return "/$name"

@@ -128,10 +128,10 @@ internal fun FileEditorScreen(
             throw e
         } catch (e: Exception) {
             if (inPlace) {
-                message = context.userErrorText(e)
+                message = context.editorErrorText(e)
             } else {
                 loadFatal = e is FileTooLargeException || e is UnsupportedTextFileException
-                loadError = context.userErrorText(e)
+                loadError = context.editorErrorText(e)
             }
         } finally {
             if (!inPlace) loading = false else reloading = false
@@ -184,6 +184,7 @@ internal fun FileEditorScreen(
         scope.launch {
             try {
                 val bytes = withContext(Dispatchers.IO) { encodeText(text, d.charset, d.lineEnding, d.bom) }
+                if (bytes.size > MAX_EDIT_BYTES) throw IOException("文件超过 2 MB，无法保存")
                 var conflictDetected = false
                 // 冲突检查与写入放在同一 IO 块，缩小检查后被外部修改的窗口；写入不可取消，避免半截文件
                 val newStamp = withContext(NonCancellable + Dispatchers.IO) {
@@ -228,6 +229,8 @@ internal fun FileEditorScreen(
                 stamp = newStamp
                 stampUnverified = committedUnverified
                 onSaved()
+                // 结果已交付页面后再清除待确认记录；页面在此之前销毁则保留记录供下次核对
+                if (target.pane == Pane.Remote) remote?.acknowledgeCommit(target.path)
                 val stillSame = editorRef.value?.text?.toString() == text
                 if (stillSame) {
                     dirty = false
@@ -240,7 +243,7 @@ internal fun FileEditorScreen(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val errorText = context.userErrorText(e)
+                val errorText = context.editorErrorText(e)
                 saveError = errorText
                 message = context.getString(R.string.editor_save_failed, errorText)
             } finally {

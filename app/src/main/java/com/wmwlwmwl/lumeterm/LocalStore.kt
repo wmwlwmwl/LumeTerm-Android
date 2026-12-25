@@ -286,15 +286,32 @@ class LocalStore(context: Context) {
         prefs.edit().putBoolean("migration_guide_dismissed", true).apply()
     }
 
-    fun loadPendingCommit(connId: String): String? =
-        prefs.getString("pending_commit_${connId.trim()}", null)?.takeIf { it.isNotBlank() }
-
-    fun savePendingCommit(connId: String, target: String?) {
-        val key = "pending_commit_${connId.trim()}"
-        val editor = prefs.edit()
-        if (target.isNullOrBlank()) editor.remove(key) else editor.putString(key, target)
-        editor.apply()
+    fun loadPendingCommits(identity: String): List<String> {
+        val raw = prefs.getString("pending_commits_${identity.trim()}", "").orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = org.json.JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotBlank() } }
+        }.getOrDefault(emptyList())
     }
+
+    fun addPendingCommit(identity: String, target: String): Boolean {
+        val key = "pending_commits_${identity.trim()}"
+        val list = loadPendingCommits(identity).toMutableList()
+        if (target !in list) list.add(target)
+        return prefs.edit().putString(key, org.json.JSONArray(list).toString()).commit()
+    }
+
+    fun removePendingCommit(identity: String, target: String): Boolean {
+        val key = "pending_commits_${identity.trim()}"
+        val list = loadPendingCommits(identity).filter { it != target }
+        val editor = prefs.edit()
+        if (list.isEmpty()) editor.remove(key) else editor.putString(key, org.json.JSONArray(list).toString())
+        return editor.commit()
+    }
+
+    fun clearPendingCommits(identity: String): Boolean =
+        prefs.edit().remove("pending_commits_${identity.trim()}").commit()
 
     fun loadTerminalFontSize() = prefs.getInt("terminal_font_size", 8)
 

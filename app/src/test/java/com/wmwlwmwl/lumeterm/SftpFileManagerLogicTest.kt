@@ -80,6 +80,12 @@ class SftpFileManagerLogicTest {
     }
 
     @Test
+    fun keysPendingCommitsByHostPortAndUser() {
+        val conn = Connection(id = "editable-id", name = "n", host = "example.com", port = 2222, username = "alice")
+        assertEquals("example.com:2222:alice", pendingCommitIdentity(conn))
+    }
+
+    @Test
     fun jschSupportsHardlinkCommit() {
         val method = com.jcraft.jsch.ChannelSftp::class.java.getMethod(
             "hardlink",

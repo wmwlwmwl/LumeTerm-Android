@@ -176,7 +176,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     var pendingOverwrite by remember { mutableStateOf<OverwritePrompt?>(null) }
     var showLeaveConfirm by remember { mutableStateOf(false) }
     var leaving by remember { mutableStateOf(false) }
-    var pendingCommitNotice by remember(conn.id) { mutableStateOf<String?>(null) }
+    var pendingCommitNotice by remember(conn.id) { mutableStateOf<List<String>?>(null) }
     var editing by remember { mutableStateOf<EditTarget?>(null) }
 
     fun leave() {
@@ -267,7 +267,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         try {
             val home = r.connect()
             connected = true
-            pendingCommitNotice = store.loadPendingCommit(conn.id)
+            pendingCommitNotice = store.loadPendingCommits(pendingCommitIdentity(conn)).ifEmpty { null }
             loadRemote(home)
         } catch (e: HostKeyRejectedException) {
             leave()
@@ -335,6 +335,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         transferName = name
         transferUploading = uploading
         scope.launch {
+            fun withWarnings(text: String): String {
+                val warning = progress.warningSummary() ?: return text
+                return "$text；$warning"
+            }
             try {
                 block(progress)
                 AppLog.i("SFTP", "transfer done bytes=${progress.done.get()} completed=${progress.completed.get()}")
@@ -347,22 +351,26 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             } catch (e: CancellationException) {
                 if (progress.cancelled.get()) {
                     val completed = progress.completed.get()
-                    message = if (completed > 0) {
-                        context.getString(R.string.sftp_transfer_cancelled_partial, completed)
-                    } else {
-                        context.getString(R.string.sftp_transfer_cancelled)
-                    }
+                    message = withWarnings(
+                        if (completed > 0) {
+                            context.getString(R.string.sftp_transfer_cancelled_partial, completed)
+                        } else {
+                            context.getString(R.string.sftp_transfer_cancelled)
+                        },
+                    )
                 } else {
                     throw e
                 }
             } catch (e: Exception) {
                 AppLog.e("SFTP", "transfer failed completed=${progress.completed.get()}", e)
                 val completed = progress.completed.get()
-                message = if (completed > 0) {
-                    context.getString(R.string.sftp_transfer_failed_partial, context.userErrorText(e), completed)
-                } else {
-                    context.getString(R.string.sftp_transfer_failed, context.userErrorText(e))
-                }
+                message = withWarnings(
+                    if (completed > 0) {
+                        context.getString(R.string.sftp_transfer_failed_partial, context.userErrorText(e), completed)
+                    } else {
+                        context.getString(R.string.sftp_transfer_failed, context.userErrorText(e))
+                    },
+                )
             } finally {
                 transferRef.set(null)
                 activeTransfer = null
@@ -389,6 +397,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             if (progress.cancelled.get()) throw CancellationException("cancelled")
             // 不跟随符号链接，避免目录链接成环时无限递归
             if (child.isLink) continue
+            // 目录被替换为链接或其他目录时中止，避免把子项写进继任目录
+            r.verifyDirectory(remoteDir)
             val safeName = sanitizeRemoteChildName(child.name)
             val target = joinRemotePath(remoteDir, safeName)
             if (child.isDir) {
@@ -404,6 +414,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     overwrite = allowOverwrite,
                     onWarning = { progress.addWarning(it) },
                 )
+                r.acknowledgeCommit(target)
                 progress.completed.incrementAndGet()
             }
         }
@@ -413,6 +424,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         r: SftpRemote,
         remoteFull: String,
         dir: File,
+        dirKey: Any?,
         name: String,
         progress: TransferProgress,
         overwrite: Boolean,
@@ -433,9 +445,12 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 onProgress = { progress.done.set(base + it) },
             )
             if (progress.cancelled.get()) throw CancellationException("cancelled")
+            withContext(Dispatchers.IO) { LocalFileTree.requireSameDirectory(dir, dirKey) }
+            r.markPendingCommit(target.absolutePath)
             withContext(Dispatchers.IO) { LocalFileTree.commitTemp(tempFile, target, overwrite) }
             committed = true
             progress.completed.incrementAndGet()
+            r.acknowledgeCommit(target.absolutePath)
         } finally {
             val created = temp
             if (!committed && created != null) {
@@ -452,10 +467,12 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         progress: TransferProgress,
         allowOverwrite: Boolean,
     ) {
+        val dirKey = withContext(Dispatchers.IO) { LocalFileTree.directoryKey(localDir) }
         val children = r.list(remoteDir)
         for (child in children) {
             if (progress.cancelled.get()) throw CancellationException("cancelled")
             if (child.isLink) continue
+            withContext(Dispatchers.IO) { LocalFileTree.requireSameDirectory(localDir, dirKey) }
             val safeName = requireSafeChildName(child.name)
             val childRemote = joinRemotePath(remoteDir, child.name)
             if (child.isDir) {
@@ -464,7 +481,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 }
                 downloadRemoteDir(r, childRemote, dir, progress, allowOverwrite)
             } else {
-                downloadFileToLocal(r, childRemote, localDir, safeName, progress, allowOverwrite)
+                downloadFileToLocal(r, childRemote, localDir, dirKey, safeName, progress, allowOverwrite)
             }
         }
     }
@@ -522,6 +539,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             overwrite = overwrite,
                             onWarning = { progress.addWarning(it) },
                         )
+                        r.acknowledgeCommit(targetPath)
                         progress.completed.incrementAndGet()
                     }
                 }
@@ -586,8 +604,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         val proceed = {
             startTransfer(label, uploading = false) { progress ->
                 progress.total.set(if (entries.any { it.isDir }) 0L else entries.sumOf { it.size })
+                val targetDirKey = withContext(Dispatchers.IO) { LocalFileTree.directoryKey(targetDir) }
                 for (entry in entries) {
                     if (progress.cancelled.get()) throw CancellationException("cancelled")
+                    withContext(Dispatchers.IO) { LocalFileTree.requireSameDirectory(targetDir, targetDirKey) }
                     val safeName = requireSafeChildName(entry.name)
                     val remoteFull = joinRemotePath(sourceDir, entry.name)
                     val overwrite = entry.name in existingNames
@@ -597,7 +617,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         }
                         downloadRemoteDir(r, remoteFull, dir, progress, overwrite)
                     } else {
-                        downloadFileToLocal(r, remoteFull, targetDir, safeName, progress, overwrite)
+                        downloadFileToLocal(r, remoteFull, targetDir, targetDirKey, safeName, progress, overwrite)
                     }
                 }
             }
@@ -1192,7 +1212,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         )
     }
 
-    pendingCommitNotice?.let { target ->
+    pendingCommitNotice?.let { targets ->
         Dialog(onDismissRequest = {}) {
             LuminDialogCard {
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1202,13 +1222,13 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         color = LuminColors.TextPrimary,
                     )
                     Text(
-                        stringResource(R.string.sftp_pending_commit_message, target),
+                        stringResource(R.string.sftp_pending_commit_message, targets.joinToString("\n")),
                         style = MaterialTheme.typography.bodyMedium,
                         color = LuminColors.TextSecondary,
                     )
                     LuminPrimaryButton(
                         onClick = {
-                            store.savePendingCommit(conn.id, null)
+                            store.clearPendingCommits(pendingCommitIdentity(conn))
                             pendingCommitNotice = null
                         },
                         modifier = Modifier.fillMaxWidth(),

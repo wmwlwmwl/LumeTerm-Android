@@ -89,24 +89,24 @@ object LocalFileTree {
         if (!file.delete()) throw IOException("删除失败")
     }
 
-    private fun directoryKey(dir: File): Any? {
+    internal fun directoryKey(dir: File): Any? {
         val attrs = readDirAttributes(dir)
-        if (attrs.isSymbolicLink || !attrs.isDirectory) throw IOException("目录在删除过程中发生变化，已中止删除：${dir.name}")
+        if (attrs.isSymbolicLink || !attrs.isDirectory) throw IOException("目录在操作过程中发生变化，已中止：${dir.name}")
         return attrs.fileKey()
     }
 
-    private fun requireSameDirectory(dir: File, expectedKey: Any?) {
+    internal fun requireSameDirectory(dir: File, expectedKey: Any?) {
         val attrs = readDirAttributes(dir)
-        if (attrs.isSymbolicLink || !attrs.isDirectory) throw IOException("目录在删除过程中发生变化，已中止删除：${dir.name}")
+        if (attrs.isSymbolicLink || !attrs.isDirectory) throw IOException("目录在操作过程中发生变化，已中止：${dir.name}")
         if (expectedKey != null && attrs.fileKey() != expectedKey) {
-            throw IOException("目录在删除过程中发生变化，已中止删除：${dir.name}")
+            throw IOException("目录在操作过程中发生变化，已中止：${dir.name}")
         }
     }
 
     private fun readDirAttributes(dir: File): BasicFileAttributes = try {
         Files.readAttributes(dir.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
     } catch (e: IOException) {
-        throw IOException("目录在删除过程中发生变化，已中止删除：${dir.name}", e)
+        throw IOException("目录在操作过程中发生变化，已中止：${dir.name}", e)
     }
 
     fun openInput(file: File): InputStream =
