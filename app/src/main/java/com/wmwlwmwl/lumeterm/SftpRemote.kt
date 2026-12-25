@@ -61,6 +61,7 @@ internal fun sha256Hex(bytes: ByteArray): String =
 
 private const val DEFAULT_FILE_PERMS = 0x180 // 0600，新文件保守权限
 private const val STAGING_DIR_PERMS = 0x1C0 // 0700
+private const val RENAME_HASH_LIMIT = 1024L * 1024L
 
 class SftpRemote(
     private val store: LocalStore,
@@ -343,6 +344,7 @@ class SftpRemote(
     suspend fun rename(oldPath: String, newPath: String) = withChannel { ch ->
         val oldAttrs = lstatOrNull(ch, oldPath) ?: throw IOException("文件不存在")
         val newName = newPath.substringAfterLast('/')
+        if (oldAttrs.isLink) throw IOException("不支持重命名符号链接：${oldPath.substringAfterLast('/')}")
         if (lstatOrNull(ch, newPath) != null) throw IOException("已存在同名文件或文件夹：$newName")
         if (oldAttrs.isDir) {
             // 目录无法硬链接：先用 mkdir 原子占位，再 rename 覆盖自己的空目录占位；目标被他人替换时 rename 失败
@@ -363,6 +365,18 @@ class SftpRemote(
             }
         } else {
             // 文件：hardlink 原子不替换创建新名称；再把旧名称原子移到随机临时名并核对，避免删除并发保存的新版本
+            // shortcut: 仅对不超过 1 MiB 的文件在副作用前读取并复核内容指纹；更大文件只比较属性，无法识别同秒同大小同权限的并发替换，避免普通重命名隐式下载整个文件
+            val oldHash = if (oldAttrs.size <= RENAME_HASH_LIMIT) {
+                try {
+                    hashChannel(ch, oldPath) ?: throw IOException("无法读取文件内容，已取消重命名")
+                } catch (e: IOException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw IOException("无法读取文件内容，已取消重命名", e)
+                }
+            } else {
+                null
+            }
             try {
                 ch.hardlink(quoteRemotePath(oldPath), quoteRemotePath(newPath))
             } catch (e: Exception) {
@@ -391,15 +405,18 @@ class SftpRemote(
                 throw IOException("重命名结果未知，新名称可能已创建，请核对：$newName", e)
             }
             val same = try {
-                sameRemoteFile(ch, temp, newPath)
+                sameRemoteFile(ch, temp, newPath, oldHash)
             } catch (e: Exception) {
                 throw IOException("重命名结果未知，新名称可能已创建，请核对：$newName", e)
             }
             if (!same) {
-                val restored = lstatOrNull(ch, oldPath) == null &&
-                    runCatching { ch.rename(quoteRemotePath(temp), quoteRemotePath(oldPath)) }.isSuccess
-                if (restored) {
-                    throw IOException("旧名称在重命名期间被修改，已保留新旧两个名称，请核对：$newName")
+                val linked = runCatching { ch.hardlink(quoteRemotePath(temp), quoteRemotePath(oldPath)) }.isSuccess
+                if (linked) {
+                    val removedTemp = runCatching { ch.rm(quoteRemotePath(temp)) }.isSuccess
+                    if (removedTemp) {
+                        throw IOException("旧名称在重命名期间被修改，已保留新旧两个名称，请核对：$newName")
+                    }
+                    throw IOException("旧名称在重命名期间被修改，已保留新旧两个名称及临时名称，请核对：$temp 与 $newName")
                 }
                 throw IOException("旧名称在重命名期间被修改，已保留临时名称，请核对：$temp 与 $newName")
             }
@@ -666,8 +683,8 @@ class SftpRemote(
         return a.permissions == b.permissions && a.getUId() == b.getUId() && a.getGId() == b.getGId()
     }
 
-    /** SFTP v3 属性无 inode：先比较属性，再比较内容指纹，确认两个名称仍指向同一版本 */
-    private fun sameRemoteFile(ch: ChannelSftp, a: String, b: String): Boolean {
+    /** SFTP v3 属性无 inode：比较属性，小文件再比较内容指纹，确认两个名称仍指向同一版本 */
+    private fun sameRemoteFile(ch: ChannelSftp, a: String, b: String, expectedHash: String?): Boolean {
         val attrsA = lstatOrNull(ch, a) ?: return false
         val attrsB = lstatOrNull(ch, b) ?: return false
         if (!attrsA.isReg || !attrsB.isReg || attrsA.isLink || attrsB.isLink || attrsA.isDir || attrsB.isDir) return false
@@ -676,9 +693,10 @@ class SftpRemote(
         ) {
             return false
         }
-        val hashA = hashChannel(ch, a) ?: return false
-        val hashB = hashChannel(ch, b) ?: return false
-        return hashA == hashB
+        if (expectedHash == null) return true
+        val hashA = runCatching { hashChannel(ch, a) }.getOrNull() ?: return false
+        val hashB = runCatching { hashChannel(ch, b) }.getOrNull() ?: return false
+        return hashA == expectedHash && hashB == expectedHash
     }
 
     private fun deleteRecursive(ch: ChannelSftp, path: String) {

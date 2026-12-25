@@ -19,9 +19,6 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 
-/** 目标可能已创建但内容未确认完整，需要保留待确认记录供用户核对 */
-class PartialCommitException(message: String, cause: Throwable) : IOException(message, cause)
-
 /** 临时文件在提交前被替换，不能按路径删除或提交 */
 class TempReplacedException(message: String) : IOException(message)
 
@@ -54,6 +51,9 @@ private data class FileIdentity(val dev: Long, val ino: Long)
 private val isAndroidRuntime: Boolean =
     System.getProperty("java.vm.name")?.contains("Dalvik", ignoreCase = true) == true ||
         System.getProperty("java.vendor")?.contains("Android", ignoreCase = true) == true
+
+private fun statModifiedAt(stat: android.system.StructStat): Long =
+    stat.st_mtim.tv_sec * 1000L + stat.st_mtim.tv_nsec / 1_000_000L
 
 /** 直接读 fd 的输入流，配合目录 fd 相对打开，避免按路径跟随被替换的祖先目录 */
 private class FdInputStream(private val fd: FileDescriptor) : InputStream() {
@@ -412,7 +412,7 @@ object LocalFileTree {
             return LocalTargetState(
                 fileKey = FileIdentity(stat.st_dev, stat.st_ino),
                 size = stat.st_size,
-                modifiedAt = stat.st_mtime * 1000L,
+                modifiedAt = statModifiedAt(stat),
                 mode = stat.st_mode and 0x1FF,
             )
         }
@@ -454,208 +454,47 @@ object LocalFileTree {
             commitNoReplace(temp, target, expectedKey)
             return
         }
-        if (expectedTarget == null) {
-            try {
-                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            } catch (e: IOException) {
-                deleteTemp(temp, expectedKey)
-                throw IOException("无法替换文件，已保留原文件", e)
-            }
-            return
-        }
-        commitConditionalReplace(temp, target, expectedKey, expectedTarget, changedMessage)
-    }
-
-    /**
-     * 平台没有 renameat2 条件替换：先把目标原子移到随机备份名并核对仍是预期版本，再以不替换方式提交新文件。
-     * 目标在提交期间被并发替换时不会覆盖继任对象，而是保留备份并报告冲突。
-     * shortcut: 目标名在备份与提交之间短暂缺失；备份清理失败会留下隐藏备份文件；升级需 renameat2(RENAME_EXCHANGE) 等原子条件替换
-     */
-    private fun commitConditionalReplace(
-        temp: File,
-        target: File,
-        expectedKey: Any?,
-        expectedTarget: LocalTargetState,
-        changedMessage: String,
-    ) {
-        if (targetState(target) != expectedTarget) throw IOException(changedMessage)
-        val parent = target.parentFile ?: throw IOException("无法写入该目录")
-        val backup = File(parent, ".lumeterm-${System.nanoTime()}-${UUID.randomUUID().toString().replace("-", "")}.bak")
-        try {
-            Files.move(target.toPath(), backup.toPath(), StandardCopyOption.ATOMIC_MOVE)
-        } catch (e: IOException) {
-            if (targetState(target) != expectedTarget) throw IOException(changedMessage, e)
-            throw IOException("无法替换文件，已保留原文件", e)
-        }
-        if (targetState(backup) != expectedTarget) {
-            if (!restoreBackup(backup, target)) {
-                throw IOException("目标在提交期间发生变化，已保留原文件与备份，请核对：${backup.name}")
-            }
+        // shortcut: 平台无 renameat2 条件替换；复核与原子替换之间目标仍可能被并发修改，升级需 renameat2(RENAME_EXCHANGE)
+        if (expectedTarget != null && targetState(target) != expectedTarget) {
             throw IOException(changedMessage)
         }
         try {
-            commitNoReplace(temp, target, expectedKey, keepTempOnConflict = true)
-        } catch (e: PartialCommitException) {
-            throw PartialCommitException("${e.message}；原文件备份：${backup.name}", e)
-        } catch (e: Exception) {
-            if (!Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                if (!restoreBackup(backup, target)) {
-                    throw IOException("无法替换文件，已保留原文件与备份，请核对：${backup.name}", e)
-                }
-                throw e
-            }
-            throw IOException("目标在提交期间被创建，已保留原文件备份，请核对：${backup.name}", e)
-        }
-        if (expectedTarget.fileKey != null) {
-            runCatching { deleteTempIfOwned(backup, expectedTarget.fileKey) }
-        } else {
-            runCatching { Files.deleteIfExists(backup.toPath()) }
+            Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        } catch (e: IOException) {
+            deleteTemp(temp, expectedKey)
+            throw IOException("无法替换文件，已保留原文件", e)
         }
     }
 
-    private fun restoreBackup(backup: File, target: File): Boolean {
-        if (Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) return false
-        return runCatching {
-            Files.move(backup.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
-        }.isSuccess
-    }
-
-    /** 原子不替换提交：优先硬链接（link(2) 目标存在即 EEXIST），不支持硬链接的存储退回 CREATE_NEW 独占创建后复制 */
-    private fun commitNoReplace(temp: File, target: File, expectedKey: Any?, keepTempOnConflict: Boolean = false) {
+    /** 原子不替换提交：优先硬链接（link(2) 目标存在即 EEXIST），不支持硬链接的存储退回原子移动发布完整文件 */
+    private fun commitNoReplace(temp: File, target: File, expectedKey: Any?) {
         val targetPath = target.toPath()
         try {
             Files.createLink(targetPath, temp.toPath())
             deleteTemp(temp, expectedKey)
             return
         } catch (e: FileAlreadyExistsException) {
-            if (!keepTempOnConflict) deleteTemp(temp, expectedKey)
+            deleteTemp(temp, expectedKey)
             throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
         } catch (e: UnsupportedOperationException) {
-            // 存储不支持硬链接，走独占创建
+            // 存储不支持硬链接，退回原子移动
         } catch (e: IOException) {
             if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-                if (!keepTempOnConflict) deleteTemp(temp, expectedKey)
+                deleteTemp(temp, expectedKey)
                 throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
             }
         }
-        commitExclusiveCopy(temp, target, expectedKey, keepTempOnConflict)
-    }
-
-    /**
-     * CREATE_NEW（O_EXCL）原子占用目标名后复制内容。
-     * Android 上以仅所有者读写（0600）创建目标，与硬链接提交权限一致，避免其他进程读到空文件或半截内容；
-     * 复制完成后按钉住 fd 的 fstat 身份复核目标路径仍指向本次创建的文件，被替换时报告失败。
-     * shortcut: 复制期间目标路径仍可能被替换，只能在完成后复核；失败时不按路径删除目标，保留并提示核对；升级需 renameat2(RENAME_NOREPLACE) 等原子不替换提交
-     */
-    internal fun commitExclusiveCopy(
-        temp: File,
-        target: File,
-        expectedKey: Any? = null,
-        keepTempOnConflict: Boolean = false,
-    ) {
-        val targetPath = target.toPath()
-        if (isAndroidRuntime) {
-            val tempMode = runCatching { Os.stat(temp.path) }.getOrNull()?.let { it.st_mode and 0x1FF }
-            val fd = try {
-                Os.open(
-                    target.path,
-                    OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_WRONLY or
-                        OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC,
-                    OsConstants.S_IRUSR or OsConstants.S_IWUSR,
-                )
-            } catch (e: ErrnoException) {
-                if (e.errno == OsConstants.EEXIST) {
-                    if (!keepTempOnConflict) deleteTemp(temp, expectedKey)
-                    throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
-                }
-                deleteTemp(temp, expectedKey)
-                throw IOException("无法替换文件，已保留原文件", e)
-            }
-            val pin = try {
-                Os.dup(fd)
-            } catch (e: ErrnoException) {
-                runCatching { Os.close(fd) }
-                deleteTemp(temp, expectedKey)
-                if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-                    throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
-                }
-                throw IOException("无法替换文件，已保留原文件", e)
-            }
-            val createdStat = try {
-                Os.fstat(pin)
-            } catch (e: ErrnoException) {
-                runCatching { Os.close(fd) }
-                runCatching { Os.close(pin) }
-                deleteTemp(temp, expectedKey)
-                if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-                    throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
-                }
-                throw IOException("无法替换文件，已保留原文件", e)
-            }
-            try {
-                Files.newInputStream(temp.toPath(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { input ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        var offset = 0
-                        while (offset < read) {
-                            val written = try {
-                                Os.write(fd, buffer, offset, read - offset)
-                            } catch (e: ErrnoException) {
-                                throw IOException("无法替换文件，已保留原文件", e)
-                            } catch (e: InterruptedIOException) {
-                                continue
-                            }
-                            if (written <= 0) throw IOException("无法替换文件，已保留原文件")
-                            offset += written
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                runCatching { Os.close(fd) }
-                runCatching { Os.close(pin) }
-                deleteTemp(temp, expectedKey)
-                if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-                    throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
-                }
-                throw IOException("无法替换文件，已保留原文件", e)
-            }
-            if (tempMode != null) runCatching { Os.fchmod(fd, tempMode) }
-            try {
-                Os.close(fd)
-            } catch (e: ErrnoException) {
-                runCatching { Os.close(pin) }
-                deleteTemp(temp, expectedKey)
-                throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
-            }
-            val current = runCatching { Os.lstat(target.path) }.getOrNull()
-            val stillOurs = current != null &&
-                (current.st_mode and OsConstants.S_IFMT) == OsConstants.S_IFREG &&
-                current.st_dev == createdStat.st_dev && current.st_ino == createdStat.st_ino
-            runCatching { Os.close(pin) }
+        // shortcut: 平台无 renameat2(RENAME_NOREPLACE)；先复核目标不存在，再原子移动发布完整文件，复核与移动之间目标仍可能被并发创建
+        if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
             deleteTemp(temp, expectedKey)
-            if (!stillOurs) {
-                throw IOException("目标在写入期间被替换，已取消提交：${target.name}")
-            }
-            return
+            throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}")
         }
         try {
-            Files.newOutputStream(targetPath, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { out ->
-                Files.copy(temp.toPath(), out)
-            }
-        } catch (e: FileAlreadyExistsException) {
-            if (!keepTempOnConflict) deleteTemp(temp, expectedKey)
-            throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
+            Files.move(temp.toPath(), targetPath, StandardCopyOption.ATOMIC_MOVE)
         } catch (e: IOException) {
-            if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-                if (!keepTempOnConflict) deleteTemp(temp, expectedKey)
-                throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
-            }
             deleteTemp(temp, expectedKey)
             throw IOException("无法替换文件，已保留原文件", e)
         }
-        deleteTemp(temp, expectedKey)
     }
 }
 
@@ -690,7 +529,7 @@ class LocalDirHandle internal constructor(
                         name = name,
                         isDir = mode == OsConstants.S_IFDIR,
                         size = if (mode == OsConstants.S_IFREG) stat.st_size else 0L,
-                        modifiedAt = stat.st_mtime * 1000L,
+                        modifiedAt = statModifiedAt(stat),
                         isLink = mode == OsConstants.S_IFLNK,
                         fileKey = FileIdentity(stat.st_dev, stat.st_ino),
                     )

@@ -201,25 +201,6 @@ class LocalFileTreeTest {
     }
 
     @Test
-    fun commitsExclusiveCopyWithoutReplacingExistingTarget() {
-        val root = Files.createTempDirectory("lumeterm-local-exclusive").toFile()
-        try {
-            val temp = LocalFileTree.createTempOutput(root, "a.txt").apply { writeText("new") }
-            LocalFileTree.commitExclusiveCopy(temp, File(root, "a.txt"))
-            assertEquals("new", File(root, "a.txt").readText())
-            assertFalse(temp.exists())
-
-            val existing = File(root, "b.txt").apply { writeText("keep") }
-            val temp2 = LocalFileTree.createTempOutput(root, "b.txt").apply { writeText("other") }
-            assertFailsWith<Exception> { LocalFileTree.commitExclusiveCopy(temp2, existing) }
-            assertEquals("keep", existing.readText())
-            assertFalse(temp2.exists())
-        } finally {
-            root.deleteRecursively()
-        }
-    }
-
-    @Test
     fun opensRegularFilesWithoutFollowingLinks() {
         val root = Files.createTempDirectory("lumeterm-local-open").toFile()
         try {

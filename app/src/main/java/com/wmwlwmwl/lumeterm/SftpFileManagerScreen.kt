@@ -428,11 +428,14 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             val safeName = sanitizeRemoteChildName(child.name)
             val target = joinRemotePath(remoteDir, safeName)
             if (child.isDir) {
-                val childHandle = withContext(Dispatchers.IO) { handle.openDir(child.name, child.fileKey) }
+                var childHandle: LocalDirHandle? = null
                 try {
-                    uploadLocalDirHandle(r, childHandle, File(child.path), target, progress, allowOverwrite)
+                    val opened = withContext(Dispatchers.IO) {
+                        handle.openDir(child.name, child.fileKey).also { childHandle = it }
+                    }
+                    uploadLocalDirHandle(r, opened, File(child.path), target, progress, allowOverwrite)
                 } finally {
-                    withContext(NonCancellable + Dispatchers.IO) { childHandle.close() }
+                    withContext(NonCancellable + Dispatchers.IO) { childHandle?.close() }
                 }
             } else {
                 val expected = if (allowOverwrite) {
@@ -467,12 +470,15 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         allowOverwrite: Boolean,
         expectedDirKey: Any? = null,
     ) {
-        val dirKey = withContext(Dispatchers.IO) { expectedDirKey ?: LocalFileTree.directoryKey(dir) }
-        val handle = withContext(Dispatchers.IO) { LocalFileTree.openDir(dir, dirKey) }
+        var handle: LocalDirHandle? = null
         try {
-            uploadLocalDirHandle(r, handle, dir, remoteDir, progress, allowOverwrite)
+            val dirKey = withContext(Dispatchers.IO) { expectedDirKey ?: LocalFileTree.directoryKey(dir) }
+            val opened = withContext(Dispatchers.IO) {
+                LocalFileTree.openDir(dir, dirKey).also { handle = it }
+            }
+            uploadLocalDirHandle(r, opened, dir, remoteDir, progress, allowOverwrite)
         } finally {
-            withContext(NonCancellable + Dispatchers.IO) { handle.close() }
+            withContext(NonCancellable + Dispatchers.IO) { handle?.close() }
         }
     }
 
@@ -534,8 +540,6 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             expectedTarget = expectedTarget,
                         )
                     }
-                } catch (e: PartialCommitException) {
-                    throw e
                 } catch (e: Exception) {
                     // 明确未提交（冲突/目标为链接或目录/临时文件被替换/移动失败）：只清理本次记录
                     if (!r.acknowledgeCommit(id)) {
@@ -649,14 +653,17 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     } else {
                         val expected = existingStates[targetPath]
                         val parent = source.parentFile ?: throw IOException("无法读取文件：${entry.name}")
-                        val parentKey = withContext(Dispatchers.IO) { LocalFileTree.directoryKey(parent) }
-                        val handle = withContext(Dispatchers.IO) { LocalFileTree.openDir(parent, parentKey) }
+                        var handle: LocalDirHandle? = null
                         try {
+                            val parentKey = withContext(Dispatchers.IO) { LocalFileTree.directoryKey(parent) }
+                            val opened = withContext(Dispatchers.IO) {
+                                LocalFileTree.openDir(parent, parentKey).also { handle = it }
+                            }
                             val base = progress.done.get()
                             val commitId = r.uploadFile(
                                 remotePath = targetPath,
                                 size = entry.size,
-                                openInput = { handle.openFile(entry.name, entry.fileKey) },
+                                openInput = { opened.openFile(entry.name, entry.fileKey) },
                                 cancelled = { progress.cancelled.get() },
                                 onProgress = { progress.done.set(base + it) },
                                 overwrite = expected != null,
@@ -668,7 +675,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             }
                             progress.completed.incrementAndGet()
                         } finally {
-                            withContext(NonCancellable + Dispatchers.IO) { handle.close() }
+                            withContext(NonCancellable + Dispatchers.IO) { handle?.close() }
                         }
                     }
                 }
