@@ -1297,6 +1297,20 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                                 pendingCommitNotice = null
                                 if (activeIds.isNotEmpty()) {
                                     message = context.getString(R.string.sftp_pending_commit_in_progress)
+                                    scope.launch {
+                                        while (activeIds.any { LocalStore.isPendingCommitActive(it) } || activeTransfer != null) {
+                                            delay(200)
+                                        }
+                                        val remoteIdentity = remote?.pendingIdentity()
+                                        val remaining = (
+                                            store.loadPendingCommits(PENDING_LOCAL_IDENTITY)
+                                                .map { PendingNoticeItem(PENDING_LOCAL_IDENTITY, it) } +
+                                                (remoteIdentity?.let { id ->
+                                                    store.loadPendingCommits(id).map { PendingNoticeItem(id, it) }
+                                                } ?: emptyList())
+                                            ).filterNot { LocalStore.isPendingCommitActive(it.commit.id) }
+                                        if (remaining.isNotEmpty()) pendingCommitNotice = remaining
+                                    }
                                 }
                             } else {
                                 message = context.getString(R.string.sftp_pending_commit_clear_failed)

@@ -34,6 +34,10 @@ class TempOutput(
         runCatching { stream.close() }
         pin?.let { runCatching { Os.close(it) } }
     }
+
+    fun setMode(mode: Int) {
+        pin?.let { Os.fchmod(it, mode) }
+    }
 }
 
 private data class TempFileKey(val dev: Long, val ino: Long)
@@ -259,6 +263,26 @@ object LocalFileTree {
         return temp.delete()
     }
 
+    private fun deleteTemp(temp: File, expectedKey: Any?) {
+        if (expectedKey == null) temp.delete() else deleteTempIfOwned(temp, expectedKey)
+    }
+
+    /** 读取已有普通文件的权限位；不支持或读取失败返回 null */
+    fun fileMode(file: File): Int? =
+        if (isAndroidRuntime) {
+            runCatching { Os.stat(file.path) }.getOrNull()
+                ?.takeIf { (it.st_mode and OsConstants.S_IFMT) == OsConstants.S_IFREG }
+                ?.let { it.st_mode and 0x1FF }
+        } else {
+            null
+        }
+
+    /** 尽力把临时文件权限恢复为原文件权限；失败时保留临时文件当前权限 */
+    fun applyTempMode(output: TempOutput, mode: Int?) {
+        if (mode == null) return
+        runCatching { output.setMode(mode) }
+    }
+
     fun commitTemp(temp: File, target: File, overwrite: Boolean = true, expectedKey: Any? = null) {
         val parent = target.parentFile ?: throw IOException("无法写入该目录")
         requireSafeChildName(target.name)
@@ -272,64 +296,115 @@ object LocalFileTree {
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：${target.name}")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")
         if (!overwrite) {
-            commitNoReplace(temp, target)
+            commitNoReplace(temp, target, expectedKey)
             return
         }
         try {
             Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         } catch (e: IOException) {
-            temp.delete()
+            deleteTemp(temp, expectedKey)
             throw IOException("无法替换文件，已保留原文件", e)
         }
     }
 
     /** 原子不替换提交：优先硬链接（link(2) 目标存在即 EEXIST），不支持硬链接的存储退回 CREATE_NEW 独占创建后复制 */
-    private fun commitNoReplace(temp: File, target: File) {
+    private fun commitNoReplace(temp: File, target: File, expectedKey: Any?) {
         val targetPath = target.toPath()
         try {
             Files.createLink(targetPath, temp.toPath())
-            temp.delete()
+            deleteTemp(temp, expectedKey)
             return
         } catch (e: FileAlreadyExistsException) {
-            temp.delete()
+            deleteTemp(temp, expectedKey)
             throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
         } catch (e: UnsupportedOperationException) {
             // 存储不支持硬链接，走独占创建
         } catch (e: IOException) {
             if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-                temp.delete()
+                deleteTemp(temp, expectedKey)
                 throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
             }
         }
-        commitExclusiveCopy(temp, target)
+        commitExclusiveCopy(temp, target, expectedKey)
     }
 
     /**
      * CREATE_NEW（O_EXCL）原子占用目标名后复制内容。
+     * Android 上先以仅所有者读写创建目标，内容完整后再放开读取权限，避免其他进程读到空文件或半截内容。
      * shortcut: 无法证明路径仍指向本次打开的文件，失败时不按路径删除目标，保留并提示核对；升级需 renameat2(RENAME_NOREPLACE) 等原子不替换提交
      */
-    internal fun commitExclusiveCopy(temp: File, target: File) {
+    internal fun commitExclusiveCopy(temp: File, target: File, expectedKey: Any? = null) {
         val targetPath = target.toPath()
+        if (isAndroidRuntime) {
+            val fd = try {
+                Os.open(
+                    target.path,
+                    OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_WRONLY or
+                        OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC,
+                    OsConstants.S_IRUSR or OsConstants.S_IWUSR,
+                )
+            } catch (e: ErrnoException) {
+                deleteTemp(temp, expectedKey)
+                if (e.errno == OsConstants.EEXIST) {
+                    throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
+                }
+                throw IOException("无法替换文件，已保留原文件", e)
+            }
+            try {
+                Files.newInputStream(temp.toPath(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        var offset = 0
+                        while (offset < read) {
+                            val written = try {
+                                Os.write(fd, buffer, offset, read - offset)
+                            } catch (e: ErrnoException) {
+                                throw IOException("无法替换文件，已保留原文件", e)
+                            } catch (e: InterruptedIOException) {
+                                continue
+                            }
+                            if (written <= 0) throw IOException("无法替换文件，已保留原文件")
+                            offset += written
+                        }
+                    }
+                }
+                // 内容完整后再放开其他主体读取；fchmod 失败时保留仅所有者可读写的保守权限
+                runCatching { Os.fchmod(fd, 0x1A4) }
+            } catch (e: Exception) {
+                runCatching { Os.close(fd) }
+                deleteTemp(temp, expectedKey)
+                if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                    throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+                }
+                throw IOException("无法替换文件，已保留原文件", e)
+            }
+            runCatching { Os.close(fd) }
+            deleteTemp(temp, expectedKey)
+            return
+        }
         try {
             Files.newOutputStream(targetPath, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { out ->
                 Files.copy(temp.toPath(), out)
             }
         } catch (e: FileAlreadyExistsException) {
-            temp.delete()
+            deleteTemp(temp, expectedKey)
             throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
         } catch (e: IOException) {
-            temp.delete()
+            deleteTemp(temp, expectedKey)
             if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
                 throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
             }
             throw IOException("无法替换文件，已保留原文件", e)
         }
-        temp.delete()
+        deleteTemp(temp, expectedKey)
     }
 }
 
 internal fun requireSafeChildName(name: String): String {
-    if (name.isEmpty() || name == "." || name == ".." || name.any { it == '/' || it == '\\' || it == '\u0000' }) {
+    val badSeparator = name.any { it == '/' || it == '\u0000' || (File.separatorChar == '\\' && it == '\\') }
+    if (name.isEmpty() || name == "." || name == ".." || badSeparator) {
         throw IOException("名称不合法：$name")
     }
     return name

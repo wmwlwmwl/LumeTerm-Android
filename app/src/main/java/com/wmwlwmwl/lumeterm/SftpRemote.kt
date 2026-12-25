@@ -458,13 +458,15 @@ class SftpRemote(
     private fun markPendingCommitBlocking(target: String, side: String): String {
         val identity = if (side == PENDING_SIDE_LOCAL) PENDING_LOCAL_IDENTITY else remotePendingIdentity
         val id = UUID.randomUUID().toString()
+        // 先标记活动再持久化：新页面在记录落盘后、标记前确认时不会误删尚未完成的提交记录
+        LocalStore.markPendingCommitActive(id)
         val saved = runCatching { store.addPendingCommit(identity, PendingCommit(id, side, target)) }
             .getOrDefault(false)
         if (!saved) {
+            LocalStore.clearPendingCommitActive(id)
             runCatching { store.removePendingCommit(identity, id) }
             throw IOException("无法记录待确认提交，已取消操作")
         }
-        LocalStore.markPendingCommitActive(id)
         return id
     }
 

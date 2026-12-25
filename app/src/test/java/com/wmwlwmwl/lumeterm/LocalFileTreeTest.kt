@@ -199,10 +199,35 @@ class LocalFileTreeTest {
     }
 
     @Test
+    fun allowsBackslashInLocalNamesWhenNotWindowsSeparator() {
+        val root = Files.createTempDirectory("lumeterm-local-backslash").toFile()
+        try {
+            if (File.separatorChar == '\\') {
+                assertFailsWith<Exception> { LocalFileTree.mkdir(root, "a\\b") }
+                return
+            }
+            val dir = LocalFileTree.mkdir(root, "a\\b")
+            assertTrue(dir.isDirectory)
+            assertEquals("a\\b", dir.name)
+            val file = File(root, "a\\b.txt").apply { writeText("x") }
+            assertFailsWith<Exception> { LocalFileTree.rename(file, "../escape.txt") }
+            assertTrue(file.exists())
+            assumeTrue("当前文件系统不提供 fileKey", hasFileKey(root))
+            val opened = LocalFileTree.openTempOutput(root, "a\\b.txt")
+            opened.stream.use { it.write("data".toByteArray()) }
+            LocalFileTree.commitTemp(opened.file, file, expectedKey = opened.fileKey)
+            assertEquals("data", file.readText())
+            opened.close()
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun rejectsUnsafeChildNamesAndUsesUniqueTempFiles() {
         val root = Files.createTempDirectory("lumeterm-local-safe").toFile()
         try {
-            for (bad in listOf("", ".", "..", "a/b", "a\\b", "a\u0000b")) {
+            for (bad in listOf("", ".", "..", "a/b", "a\u0000b")) {
                 assertFailsWith<Exception> { LocalFileTree.mkdir(root, bad) }
                 assertFailsWith<Exception> { LocalFileTree.ensureDir(root, bad) }
                 assertFailsWith<Exception> { LocalFileTree.findChild(root, bad) }

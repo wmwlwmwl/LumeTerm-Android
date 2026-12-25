@@ -207,10 +207,12 @@ fun writeLocalTextFile(file: File, bytes: ByteArray) {
         file
     }
     val parent = target.parentFile ?: throw IOException("无法写入该目录")
+    val mode = LocalFileTree.fileMode(target)
     val opened = LocalFileTree.openTempOutput(parent, target.name)
     var committed = false
     try {
         opened.stream.use { it.write(bytes) }
+        LocalFileTree.applyTempMode(opened, mode)
         LocalFileTree.commitTemp(opened.file, target, overwrite = true, expectedKey = opened.fileKey)
         committed = true
     } finally {
