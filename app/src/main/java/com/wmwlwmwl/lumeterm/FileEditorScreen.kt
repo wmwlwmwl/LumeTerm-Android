@@ -231,15 +231,17 @@ internal fun FileEditorScreen(
                 stampUnverified = committedUnverified
                 onSaved()
                 // 结果已交付页面后再清除待确认记录；页面在此之前销毁则保留记录供下次核对
-                remoteCommitId?.let { remote?.acknowledgeCommit(it) }
+                val recordCleared = remoteCommitId?.let { remote?.acknowledgeCommit(it) } ?: true
                 val stillSame = editorRef.value?.text?.toString() == text
                 if (stillSame) {
                     dirty = false
-                    message = context.getString(if (committedUnverified) R.string.editor_saved_unverified else R.string.editor_saved)
+                    val saved = context.getString(if (committedUnverified) R.string.editor_saved_unverified else R.string.editor_saved)
+                    message = if (recordCleared) saved else "$saved；${context.getString(R.string.sftp_commit_record_clear_failed)}"
                     if (closeAfter) onClose()
                 } else {
                     dirty = true
-                    message = context.getString(R.string.editor_saved_with_new_edits)
+                    val saved = context.getString(R.string.editor_saved_with_new_edits)
+                    message = if (recordCleared) saved else "$saved；${context.getString(R.string.sftp_commit_record_clear_failed)}"
                 }
             } catch (e: CancellationException) {
                 throw e

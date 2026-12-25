@@ -450,8 +450,9 @@ class SftpRemote(
     suspend fun markPendingCommit(target: String, side: String = PENDING_SIDE_LOCAL): String =
         withContext(Dispatchers.IO) { markPendingCommitBlocking(target, side) }
 
-    suspend fun acknowledgeCommit(commitId: String) = withContext(Dispatchers.IO) {
-        removePendingCommit(commitId)
+    suspend fun acknowledgeCommit(commitId: String): Boolean = withContext(Dispatchers.IO) {
+        // 落盘失败时立即重试一次；仍失败由调用方警告，并在下次启动核对时再次清理
+        removePendingCommit(commitId) || removePendingCommit(commitId)
     }
 
     private fun markPendingCommitBlocking(target: String, side: String): String {
@@ -466,9 +467,10 @@ class SftpRemote(
         return id
     }
 
-    private fun removePendingCommit(commitId: String) {
-        runCatching { store.removePendingCommit(PENDING_LOCAL_IDENTITY, commitId) }
-        runCatching { store.removePendingCommit(remotePendingIdentity, commitId) }
+    private fun removePendingCommit(commitId: String): Boolean {
+        val local = runCatching { store.removePendingCommit(PENDING_LOCAL_IDENTITY, commitId) }.getOrDefault(false)
+        val remote = runCatching { store.removePendingCommit(remotePendingIdentity, commitId) }.getOrDefault(false)
+        return local && remote
     }
 
     /** 提交前把暂存文件的所有者、所属组与权限恢复为目标文件的值；仅修改不一致的字段，任一步失败都中止提交 */

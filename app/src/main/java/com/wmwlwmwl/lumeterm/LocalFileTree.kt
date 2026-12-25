@@ -15,7 +15,10 @@ import java.util.UUID
 /** 目标可能已创建但内容未确认完整，需要保留待确认记录供用户核对 */
 class PartialCommitException(message: String, cause: Throwable) : IOException(message, cause)
 
-class TempOutput(val file: File, val stream: OutputStream, val fileKey: Any?)
+/** 临时文件在提交前被替换，不能按路径删除或提交 */
+class TempReplacedException(message: String) : IOException(message)
+
+class TempOutput(val file: File, val stream: OutputStream, val fileKey: Any)
 
 data class LocalEntry(
     val path: String,
@@ -141,9 +144,14 @@ object LocalFileTree {
             StandardOpenOption.WRITE,
             LinkOption.NOFOLLOW_LINKS,
         )
-        val key = runCatching {
+        val key = try {
             Files.readAttributes(temp.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
-        }.getOrNull()
+                ?: throw IOException("无法获取临时文件身份：$name")
+        } catch (e: IOException) {
+            runCatching { out.close() }
+            temp.delete()
+            throw IOException("无法读取临时文件身份：$name", e)
+        }
         return TempOutput(temp, out, key)
     }
 
@@ -152,13 +160,13 @@ object LocalFileTree {
         requireSafeChildName(target.name)
         if (temp.parentFile?.canonicalFile != parent.canonicalFile) throw IOException("临时文件位置不正确")
         if (Files.isSymbolicLink(temp.toPath()) || !Files.isRegularFile(temp.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-            throw IOException("临时文件已被替换，已取消提交")
+            throw TempReplacedException("临时文件已被替换，已取消提交")
         }
         if (expectedKey != null) {
             val currentKey = runCatching {
                 Files.readAttributes(temp.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
             }.getOrNull()
-            if (currentKey != expectedKey) throw IOException("临时文件已被替换，已取消提交")
+            if (currentKey != expectedKey) throw TempReplacedException("临时文件已被替换，已取消提交")
         }
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：${target.name}")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")

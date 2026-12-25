@@ -107,7 +107,7 @@ class FileEditorTest {
             file.writeText("old")
             writeLocalTextFile(file, "new".toByteArray())
             assertEquals("new", file.readText())
-            assertTrue(dir.listFiles().orEmpty().none { it.name.endsWith(".lumeterm.tmp") })
+            assertEquals(listOf("a.txt"), dir.listFiles().orEmpty().map { it.name })
             val stamp = localStamp(file)
             assertTrue(stamp != null && stamp.size == 3L)
         } finally {

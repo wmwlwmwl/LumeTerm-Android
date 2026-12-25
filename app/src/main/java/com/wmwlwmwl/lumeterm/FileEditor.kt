@@ -212,6 +212,7 @@ fun writeLocalTextFile(file: File, bytes: ByteArray) {
     }
     val parent = target.parentFile ?: throw IOException("无法写入该目录")
     val temp = File(parent, ".lumeterm-${System.nanoTime()}-${java.util.UUID.randomUUID().toString().replace("-", "")}.tmp")
+    var tempOwned = true
     try {
         // 以 O_EXCL + NOFOLLOW 创建并打开，流绑定本次创建的 inode，不按路径重新打开
         val out = Files.newOutputStream(
@@ -228,14 +229,17 @@ fun writeLocalTextFile(file: File, bytes: ByteArray) {
         val currentKey = runCatching {
             Files.readAttributes(temp.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
         }.getOrNull()
-        if (key != null && currentKey != key) throw IOException("临时文件已被替换，已取消保存")
+        if (key != null && currentKey != key) {
+            tempOwned = false
+            throw TempReplacedException("临时文件已被替换，已取消保存")
+        }
         try {
             Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         } catch (e: IOException) {
             throw IOException("无法替换文件，已保留原文件", e)
         }
     } catch (e: Exception) {
-        temp.delete()
+        if (tempOwned) temp.delete()
         throw e
     }
 }

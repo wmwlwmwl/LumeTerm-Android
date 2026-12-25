@@ -83,6 +83,8 @@ private data class DeleteTarget(val pane: Pane, val id: String, val name: String
 
 private data class OverwritePrompt(val name: String, val count: Int, val hasDir: Boolean, val proceed: () -> Unit)
 
+private data class PendingNoticeItem(val identity: String, val commit: PendingCommit)
+
 private class TransferProgress {
     val done = AtomicLong(0)
     val total = AtomicLong(0)
@@ -177,7 +179,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     var pendingOverwrite by remember { mutableStateOf<OverwritePrompt?>(null) }
     var showLeaveConfirm by remember { mutableStateOf(false) }
     var leaving by remember { mutableStateOf(false) }
-    var pendingCommitNotice by remember(conn.id) { mutableStateOf<List<PendingCommit>?>(null) }
+    var pendingCommitNotice by remember(conn.id) { mutableStateOf<List<PendingNoticeItem>?>(null) }
     var editing by remember { mutableStateOf<EditTarget?>(null) }
 
     fun leave() {
@@ -262,7 +264,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
 
     // 本机下载的核对提示不依赖 SSH 登录，进入页面即显示
     LaunchedEffect(conn.id) {
-        pendingCommitNotice = store.loadPendingCommits(PENDING_LOCAL_IDENTITY).ifEmpty { null }
+        pendingCommitNotice = store.loadPendingCommits(PENDING_LOCAL_IDENTITY)
+            .map { PendingNoticeItem(PENDING_LOCAL_IDENTITY, it) }
+            .ifEmpty { null }
     }
 
     LaunchedEffect(remote, retryNonce) {
@@ -273,9 +277,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         try {
             val home = r.connect()
             connected = true
+            val remoteIdentity = r.pendingIdentity()
             pendingCommitNotice = (
-                store.loadPendingCommits(PENDING_LOCAL_IDENTITY) +
-                    store.loadPendingCommits(r.pendingIdentity())
+                store.loadPendingCommits(PENDING_LOCAL_IDENTITY).map { PendingNoticeItem(PENDING_LOCAL_IDENTITY, it) } +
+                    store.loadPendingCommits(remoteIdentity).map { PendingNoticeItem(remoteIdentity, it) }
                 ).ifEmpty { null }
             loadRemote(home)
         } catch (e: HostKeyRejectedException) {
@@ -371,7 +376,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     throw e
                 }
             } catch (e: Exception) {
-                AppLog.e("SFTP", "transfer failed completed=${progress.completed.get()}", e)
+                AppLog.e("SFTP", "transfer failed completed=${progress.completed.get()} type=${e.javaClass.simpleName}")
                 val completed = progress.completed.get()
                 message = withWarnings(
                     if (completed > 0) {
@@ -423,7 +428,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     overwrite = allowOverwrite,
                     onWarning = { progress.addWarning(it) },
                 )
-                r.acknowledgeCommit(commitId)
+                if (!r.acknowledgeCommit(commitId)) {
+                    progress.addWarning(context.getString(R.string.sftp_commit_record_clear_failed))
+                }
                 progress.completed.incrementAndGet()
             }
         }
@@ -443,6 +450,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         var temp: File? = null
         var tempKey: Any? = null
         var committed = false
+        var tempOwned = true
         try {
             withContext(Dispatchers.IO) { LocalFileTree.requireSameDirectory(dir, dirKey) }
             val base = progress.done.get()
@@ -463,7 +471,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             val commitId = withContext(NonCancellable) { r.markPendingCommit(target.absolutePath) }
             if (progress.cancelled.get()) {
                 // 尚未开始提交：清除本次记录，避免误报
-                withContext(NonCancellable) { r.acknowledgeCommit(commitId) }
+                if (!withContext(NonCancellable) { r.acknowledgeCommit(commitId) }) {
+                    progress.addWarning(context.getString(R.string.sftp_commit_record_clear_failed))
+                }
                 throw CancellationException("cancelled")
             }
             withContext(NonCancellable) {
@@ -473,18 +483,29 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     }
                 } catch (e: PartialCommitException) {
                     throw e
+                } catch (e: TempReplacedException) {
+                    // 临时文件已被替换：不能按路径删除，只清理本次记录
+                    tempOwned = false
+                    if (!r.acknowledgeCommit(commitId)) {
+                        progress.addWarning(context.getString(R.string.sftp_commit_record_clear_failed))
+                    }
+                    throw e
                 } catch (e: Exception) {
-                    // 明确未提交（冲突/目标为链接或目录/临时文件被替换/移动失败）：只清理本次记录
-                    r.acknowledgeCommit(commitId)
+                    // 明确未提交（冲突/目标为链接或目录/移动失败）：只清理本次记录
+                    if (!r.acknowledgeCommit(commitId)) {
+                        progress.addWarning(context.getString(R.string.sftp_commit_record_clear_failed))
+                    }
                     throw e
                 }
                 committed = true
                 progress.completed.incrementAndGet()
-                r.acknowledgeCommit(commitId)
+                if (!r.acknowledgeCommit(commitId)) {
+                    progress.addWarning(context.getString(R.string.sftp_commit_record_clear_failed))
+                }
             }
         } finally {
             val created = temp
-            if (!committed && created != null) {
+            if (!committed && tempOwned && created != null) {
                 // 取消或失败都删掉临时文件，避免留下半截文件
                 withContext(NonCancellable + Dispatchers.IO) { created.delete() }
             }
@@ -570,7 +591,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             overwrite = overwrite,
                             onWarning = { progress.addWarning(it) },
                         )
-                        r.acknowledgeCommit(commitId)
+                        if (!r.acknowledgeCommit(commitId)) {
+                            progress.addWarning(context.getString(R.string.sftp_commit_record_clear_failed))
+                        }
                         progress.completed.incrementAndGet()
                     }
                 }
@@ -1247,7 +1270,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         val localLabel = stringResource(R.string.sftp_pending_commit_local)
         val remoteLabel = stringResource(R.string.sftp_pending_commit_remote)
         val body = targets.joinToString("\n") { item ->
-            "${if (item.side == PENDING_SIDE_LOCAL) localLabel else remoteLabel}：${item.target}"
+            "${if (item.commit.side == PENDING_SIDE_LOCAL) localLabel else remoteLabel}：${item.commit.target}"
         }
         Dialog(onDismissRequest = {}) {
             LuminDialogCard {
@@ -1267,9 +1290,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     )
                     LuminPrimaryButton(
                         onClick = {
-                            val clearedLocal = store.clearPendingCommits(PENDING_LOCAL_IDENTITY)
-                            val clearedRemote = remote?.pendingIdentity()?.let { store.clearPendingCommits(it) } ?: true
-                            if (clearedLocal && clearedRemote) {
+                            val cleared = targets.map { store.removePendingCommit(it.identity, it.commit.id) }.all { it }
+                            if (cleared) {
                                 pendingCommitNotice = null
                             } else {
                                 message = context.getString(R.string.sftp_pending_commit_clear_failed)

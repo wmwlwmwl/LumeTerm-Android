@@ -2,6 +2,9 @@ package com.wmwlwmwl.lumeterm
 
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -99,11 +102,35 @@ class LocalFileTreeTest {
     fun opensTempOutputExclusivelyAndCommits() {
         val root = Files.createTempDirectory("lumeterm-local-temp").toFile()
         try {
+            val probe = Files.createTempFile(root.toPath(), "probe", ".tmp")
+            val hasFileKey = runCatching {
+                Files.readAttributes(probe, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
+            }.getOrNull() != null
+            probe.toFile().delete()
+            assumeTrue("当前文件系统不提供 fileKey", hasFileKey)
             val opened = LocalFileTree.openTempOutput(root, "a.txt")
             opened.stream.use { it.write("data".toByteArray()) }
             LocalFileTree.commitTemp(opened.file, File(root, "a.txt"), overwrite = false, expectedKey = opened.fileKey)
             assertEquals("data", File(root, "a.txt").readText())
             assertFalse(opened.file.exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsReplacedTempFileWithoutDeletingIt() {
+        val root = Files.createTempDirectory("lumeterm-local-replaced").toFile()
+        try {
+            val opened = runCatching { LocalFileTree.openTempOutput(root, "a.txt") }.getOrNull() ?: return
+            opened.stream.close()
+            val replacement = File(root, "replacement.tmp").apply { writeText("replacement") }
+            Files.move(replacement.toPath(), opened.file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            assertFailsWith<TempReplacedException> {
+                LocalFileTree.commitTemp(opened.file, File(root, "a.txt"), expectedKey = opened.fileKey)
+            }
+            assertEquals("replacement", opened.file.readText())
+            assertFalse(File(root, "a.txt").exists())
         } finally {
             root.deleteRecursively()
         }

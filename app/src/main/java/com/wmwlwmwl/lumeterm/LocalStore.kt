@@ -332,10 +332,6 @@ class LocalStore(context: Context) {
         }.getOrDefault(false)
     }
 
-    fun clearPendingCommits(identity: String): Boolean = synchronized(dataLock) {
-        prefs.edit().remove("pending_commits_${identity.trim()}").commit()
-    }
-
     private fun pendingCommitsJson(list: List<PendingCommit>): String {
         val arr = org.json.JSONArray()
         for (item in list) {
