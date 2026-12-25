@@ -1166,7 +1166,6 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             onConfirm = {
                 showLeaveConfirm = false
                 transferRef.get()?.cancelled?.set(true)
-                leave()
             },
         )
     }

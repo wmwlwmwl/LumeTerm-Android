@@ -473,8 +473,8 @@
     <string name="sftp_transfer_failed">传输失败：%1$s</string>
     <string name="sftp_transfer_failed_partial">传输失败：%1$s（已完成 %2$d 个文件）</string>
     <string name="sftp_leave_title">传输进行中</string>
-    <string name="sftp_leave_message">离开将取消当前传输。</string>
-    <string name="sftp_leave_confirm">离开</string>
+    <string name="sftp_leave_message">请等待传输完成，或取消当前传输后再离开。</string>
+    <string name="sftp_leave_confirm">取消传输</string>
     <string name="sftp_cancel_transfer">取消传输</string>
     <string name="sftp_connecting">正在连接…</string>
     <string name="sftp_retry">重试</string>
@@ -496,6 +496,7 @@
     <string name="sftp_edit">编辑</string>
     <string name="editor_save">保存</string>
     <string name="editor_saving">保存中…</string>
+    <string name="editor_reloading">正在重新加载，请稍候</string>
     <string name="editor_loading">加载中…</string>
     <string name="editor_saved">已保存</string>
     <string name="editor_saved_with_new_edits">已保存，但保存期间有新修改</string>

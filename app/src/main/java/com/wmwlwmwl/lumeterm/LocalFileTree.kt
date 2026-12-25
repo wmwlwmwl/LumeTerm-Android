@@ -3,10 +3,12 @@ package com.wmwlwmwl.lumeterm
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 
 data class LocalEntry(
     val path: String,
@@ -69,10 +71,36 @@ object LocalFileTree {
             return
         }
         if (file.isDirectory) {
+            // shortcut: Java NIO 没有目录句柄相对删除，只能在列举后和删除每个子项前用 NOFOLLOW 属性与 fileKey 复核目录身份
+            val key = directoryKey(file)
             val children = file.listFiles() ?: throw IOException("无法读取目录：${file.absolutePath}")
-            for (child in children) delete(child)
+            requireSameDirectory(file, key)
+            for (child in children) {
+                requireSameDirectory(file, key)
+                delete(child)
+            }
         }
         if (!file.delete()) throw IOException("删除失败")
+    }
+
+    private fun directoryKey(dir: File): Any? {
+        val attrs = readDirAttributes(dir)
+        if (attrs.isSymbolicLink || !attrs.isDirectory) throw IOException("目录在删除过程中发生变化，已中止删除：${dir.name}")
+        return attrs.fileKey()
+    }
+
+    private fun requireSameDirectory(dir: File, expectedKey: Any?) {
+        val attrs = readDirAttributes(dir)
+        if (attrs.isSymbolicLink || !attrs.isDirectory) throw IOException("目录在删除过程中发生变化，已中止删除：${dir.name}")
+        if (expectedKey != null && attrs.fileKey() != expectedKey) {
+            throw IOException("目录在删除过程中发生变化，已中止删除：${dir.name}")
+        }
+    }
+
+    private fun readDirAttributes(dir: File): BasicFileAttributes = try {
+        Files.readAttributes(dir.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    } catch (e: IOException) {
+        throw IOException("目录在删除过程中发生变化，已中止删除：${dir.name}", e)
     }
 
     fun openInput(file: File): InputStream =
@@ -92,24 +120,7 @@ object LocalFileTree {
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：${target.name}")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")
         if (!overwrite) {
-            // 独占创建占位文件（O_EXCL）原子占用目标名，再原子替换自己的占位，避免覆盖并发创建的目标
-            val created = try {
-                target.createNewFile()
-            } catch (e: IOException) {
-                temp.delete()
-                throw IOException("无法替换文件，已保留原文件", e)
-            }
-            if (!created) {
-                temp.delete()
-                throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}")
-            }
-            try {
-                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            } catch (e: IOException) {
-                target.delete()
-                temp.delete()
-                throw IOException("无法替换文件，已保留原文件", e)
-            }
+            commitNoReplace(temp, target)
             return
         }
         try {
@@ -118,6 +129,55 @@ object LocalFileTree {
             temp.delete()
             throw IOException("无法替换文件，已保留原文件", e)
         }
+    }
+
+    /** 原子不替换提交：优先硬链接（link(2) 目标存在即 EEXIST），不支持硬链接的存储退回 CREATE_NEW 独占创建后复制 */
+    private fun commitNoReplace(temp: File, target: File) {
+        val targetPath = target.toPath()
+        try {
+            Files.createLink(targetPath, temp.toPath())
+            temp.delete()
+            return
+        } catch (e: FileAlreadyExistsException) {
+            temp.delete()
+            throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
+        } catch (e: UnsupportedOperationException) {
+            // 存储不支持硬链接，走独占创建
+        } catch (e: IOException) {
+            if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                temp.delete()
+                throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
+            }
+        }
+        commitExclusiveCopy(temp, target)
+    }
+
+    /** CREATE_NEW（O_EXCL）原子占用目标名后复制内容；失败时只删除仍是本次创建的文件 */
+    internal fun commitExclusiveCopy(temp: File, target: File) {
+        val targetPath = target.toPath()
+        try {
+            Files.newOutputStream(targetPath, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { out ->
+                val createdKey = runCatching {
+                    Files.readAttributes(targetPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
+                }.getOrNull()
+                try {
+                    Files.copy(temp.toPath(), out)
+                } catch (e: IOException) {
+                    val currentKey = runCatching {
+                        Files.readAttributes(targetPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
+                    }.getOrNull()
+                    if (createdKey != null && createdKey == currentKey) target.delete()
+                    throw e
+                }
+            }
+        } catch (e: FileAlreadyExistsException) {
+            temp.delete()
+            throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
+        } catch (e: IOException) {
+            temp.delete()
+            throw IOException("无法替换文件，已保留原文件", e)
+        }
+        temp.delete()
     }
 }
 

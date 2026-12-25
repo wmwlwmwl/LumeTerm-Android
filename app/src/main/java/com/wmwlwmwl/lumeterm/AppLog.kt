@@ -6,7 +6,9 @@ import android.util.Log
 import androidx.core.content.FileProvider
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Collections
 import java.util.Date
+import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -148,14 +150,15 @@ object AppLog {
     }
 
     private fun sanitizedTrace(err: Throwable): String = buildString {
+        val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
         var current: Throwable? = err
-        var depth = 0
-        while (current != null && depth < 5) {
-            if (depth > 0) append("Caused by: ")
+        var first = true
+        while (current != null && seen.add(current)) {
+            if (!first) append("Caused by: ")
+            first = false
             append(current.javaClass.name).append('\n')
             for (frame in current.stackTrace) append("    at ").append(frame).append('\n')
             current = current.cause
-            depth++
         }
     }
 

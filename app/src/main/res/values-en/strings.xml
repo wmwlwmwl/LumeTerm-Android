@@ -472,8 +472,8 @@ Local data is unaffected.</string>
     <string name="sftp_transfer_failed">Transfer failed: %1$s</string>
     <string name="sftp_transfer_failed_partial">Transfer failed: %1$s (%2$d files completed)</string>
     <string name="sftp_leave_title">Transfer in progress</string>
-    <string name="sftp_leave_message">Leaving will cancel the current transfer.</string>
-    <string name="sftp_leave_confirm">Leave</string>
+    <string name="sftp_leave_message">Wait for the transfer to finish, or cancel it before leaving.</string>
+    <string name="sftp_leave_confirm">Cancel transfer</string>
     <string name="sftp_cancel_transfer">Cancel transfer</string>
     <string name="sftp_connecting">Connecting…</string>
     <string name="sftp_retry">Retry</string>
@@ -495,6 +495,7 @@ Local data is unaffected.</string>
     <string name="sftp_edit">Edit</string>
     <string name="editor_save">Save</string>
     <string name="editor_saving">Saving…</string>
+    <string name="editor_reloading">Reloading, please wait</string>
     <string name="editor_loading">Loading…</string>
     <string name="editor_saved">Saved</string>
     <string name="editor_saved_with_new_edits">Saved, but there are newer edits</string>

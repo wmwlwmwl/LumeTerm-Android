@@ -275,16 +275,18 @@ class SftpRemote(
                 if (overwrite) {
                     ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
                 } else {
-                    renameNoReplace(ch, temp, target)
+                    // 禁止覆盖：hardlink@openssh.com 由服务器执行 link(2)，目标存在时原子失败，不会替换目标
+                    ch.hardlink(quoteRemotePath(temp), quoteRemotePath(target))
                 }
             } catch (e: Exception) {
-                if (e is IOException) throw e
-                val targetExists = runCatching { lstatOrNull(ch, target) }.getOrNull() != null
-                if (!overwrite && targetExists) {
-                    throw IOException("目标在传输期间被创建，已取消覆盖：$name", e)
+                if (!overwrite && isServerRejection(e)) {
+                    val targetExists = runCatching { lstatOrNull(ch, target) }.getOrNull() != null
+                    if (targetExists) throw IOException("目标在传输期间被创建，已取消覆盖：$name", e)
+                    throw IOException("服务器无法保证不覆盖提交，已保留原文件", e)
                 }
                 throw replaceFailure(e)
             }
+            if (!overwrite) runCatching { ch.rm(quoteRemotePath(temp)) }
             tempPath = null
             runCatching { ch.rmdir(quoteRemotePath(dir)) }
             stagingDir = null
@@ -350,30 +352,6 @@ class SftpRemote(
         return stagingDir to joinRemotePath(stagingDir, "d${randomHex(8)}")
     }
 
-    /**
-     * 禁止覆盖提交：临时关闭 JSch 的 posix-rename 扩展，改发标准 SSH_FXP_RENAME。
-     * OpenSSH 的标准 rename 用 link+unlink 实现，目标已存在时原子失败，不会替换目标。
-     * shortcut: 依赖 JSch 私有字段 extension_posix_rename（proguard 已 keep）；反射失败时退回 lstat 检查后 rename
-     */
-    private fun renameNoReplace(ch: ChannelSftp, temp: String, target: String) {
-        val field = runCatching {
-            ChannelSftp::class.java.getDeclaredField("extension_posix_rename").apply { isAccessible = true }
-        }.getOrNull()
-        val previous = field?.let { runCatching { it.getBoolean(ch) }.getOrNull() }
-        if (field != null && previous != null && runCatching { field.setBoolean(ch, false) }.isSuccess) {
-            try {
-                ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
-                return
-            } finally {
-                runCatching { field.setBoolean(ch, previous) }
-            }
-        }
-        if (lstatOrNull(ch, target) != null) {
-            throw IOException("目标在传输期间被创建，已取消覆盖：${target.substringAfterLast('/')}")
-        }
-        ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
-    }
-
     private fun cleanupStaging(ch: ChannelSftp, stagingDir: String, tempPath: String) {
         runCatching { ch.rm(quoteRemotePath(tempPath)) }
         runCatching { ch.rmdir(quoteRemotePath(stagingDir)) }
@@ -407,15 +385,25 @@ class SftpRemote(
         when {
             attrs.isLink -> ch.rm(quoteRemotePath(path))
             attrs.isDir -> {
+                // shortcut: SFTP 没有目录句柄相对删除，只能在列举后和删除每个子项前重新 lstat 复核目录仍是普通目录
                 @Suppress("UNCHECKED_CAST")
                 val children = ch.ls(quoteRemotePath(path)) as Vector<ChannelSftp.LsEntry>
+                requireRemoteDir(ch, path)
                 for (entry in children) {
                     if (entry.filename == "." || entry.filename == "..") continue
+                    requireRemoteDir(ch, path)
                     deleteRecursive(ch, joinRemotePath(path, entry.filename))
                 }
                 ch.rmdir(quoteRemotePath(path))
             }
             else -> ch.rm(quoteRemotePath(path))
+        }
+    }
+
+    private fun requireRemoteDir(ch: ChannelSftp, path: String) {
+        val attrs = ch.lstat(quoteRemotePath(path))
+        if (attrs.isLink || !attrs.isDir) {
+            throw IOException("目录在删除过程中发生变化，已中止删除：${path.substringAfterLast('/')}")
         }
     }
 
@@ -460,21 +448,24 @@ internal fun quoteRemotePath(path: String): String = buildString(path.length) {
     }
 }
 
-/** 区分服务器明确拒绝 rename（原文件保留）与连接中断/异常响应（替换结果未知） */
-internal fun replaceFailure(e: Exception): IOException {
+/** 服务器明确拒绝（收到非空状态消息且无底层 cause），区别于连接中断/异常响应 */
+internal fun isServerRejection(e: Exception): Boolean {
     val message = e.message.orEmpty().trim()
-    val serverRejected = e is SftpException &&
+    return e is SftpException &&
         e.cause == null &&
         message.isNotEmpty() &&
         !message.contains("not connected", ignoreCase = true) &&
         !message.contains("channel is down", ignoreCase = true) &&
         !message.contains("session is down", ignoreCase = true)
-    return if (serverRejected) {
+}
+
+/** 区分服务器明确拒绝 rename（原文件保留）与连接中断/异常响应（替换结果未知） */
+internal fun replaceFailure(e: Exception): IOException =
+    if (isServerRejection(e)) {
         IOException("服务器不支持原子替换，已保留原文件", e)
     } else {
         IOException("替换结果未知：连接中断或服务器响应异常，请重新连接后核对文件内容", e)
     }
-}
 
 internal fun parentRemotePath(path: String): String {
     val trimmed = path.trimEnd('/')

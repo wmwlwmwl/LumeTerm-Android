@@ -80,23 +80,30 @@ class SftpFileManagerLogicTest {
     }
 
     @Test
-    fun jschExposesPosixRenameFlagForNoReplaceCommit() {
-        val field = com.jcraft.jsch.ChannelSftp::class.java.getDeclaredField("extension_posix_rename")
-        assertEquals(Boolean::class.javaPrimitiveType, field.type)
+    fun jschSupportsHardlinkCommit() {
+        val method = com.jcraft.jsch.ChannelSftp::class.java.getMethod(
+            "hardlink",
+            String::class.java,
+            String::class.java,
+        )
+        assertEquals(Void.TYPE, method.returnType)
     }
 
     @Test
     fun distinguishesReplaceFailures() {
         val rejected = replaceFailure(com.jcraft.jsch.SftpException(4, "Failure"))
         assertTrue(rejected.message.orEmpty().contains("已保留原文件"), rejected.message)
+        assertTrue(isServerRejection(com.jcraft.jsch.SftpException(4, "Failure")))
         val wrapped = replaceFailure(
             com.jcraft.jsch.SftpException(4, "java.io.IOException: Pipe closed", java.io.IOException("Pipe closed")),
         )
         assertTrue(wrapped.message.orEmpty().contains("替换结果未知"), wrapped.message)
+        assertTrue(!isServerRejection(com.jcraft.jsch.SftpException(4, "", java.io.IOException("Pipe closed"))))
         val down = replaceFailure(com.jcraft.jsch.SftpException(4, "The channel is not connected."))
         assertTrue(down.message.orEmpty().contains("替换结果未知"), down.message)
         val empty = replaceFailure(com.jcraft.jsch.SftpException(4, ""))
         assertTrue(empty.message.orEmpty().contains("替换结果未知"), empty.message)
+        assertTrue(!isServerRejection(com.jcraft.jsch.SftpException(4, "")))
     }
 
     @Test

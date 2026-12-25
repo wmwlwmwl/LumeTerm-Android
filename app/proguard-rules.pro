@@ -3,10 +3,6 @@
 # --- JSch：按类名字符串反射实例化（com.jcraft.jsch.bc.* 在 Android 上走 BC 路径） ---
 -keep class com.jcraft.jsch.** { *; }
 -dontwarn com.jcraft.jsch.**
-# SftpRemote 反射临时关闭 posix-rename 扩展，禁止覆盖上传需要保留字段名
--keepclassmembers class com.jcraft.jsch.ChannelSftp {
-    private boolean extension_posix_rename;
-}
 
 # --- BouncyCastle：JSch 的 bc.* 桥接直接调用这些类；Provider 经 META-INF/services 反射 ---
 -keep class org.bouncycastle.crypto.** { *; }

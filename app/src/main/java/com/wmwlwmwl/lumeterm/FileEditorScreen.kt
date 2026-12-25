@@ -248,6 +248,10 @@ internal fun FileEditorScreen(
             message = context.getString(R.string.editor_saving)
             return
         }
+        if (reloading) {
+            message = context.getString(R.string.editor_reloading)
+            return
+        }
         if (dirty) showUnsaved = true else onClose()
     }
 
