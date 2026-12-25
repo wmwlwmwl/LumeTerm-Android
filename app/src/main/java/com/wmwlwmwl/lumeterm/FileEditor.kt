@@ -211,6 +211,7 @@ fun writeLocalTextFile(file: File, bytes: ByteArray, expectedState: LocalTargetS
     val expected = expectedState ?: LocalFileTree.targetState(target)
     val opened = LocalFileTree.openTempOutput(parent, target.name)
     var committed = false
+    var keepTemp = false
     try {
         opened.stream.use { it.write(bytes) }
         LocalFileTree.applyTempMode(opened, expected?.mode)
@@ -221,10 +222,14 @@ fun writeLocalTextFile(file: File, bytes: ByteArray, expectedState: LocalTargetS
             expectedKey = opened.fileKey,
             expectedTarget = expected,
             changedMessage = "目标在保存期间发生变化，已取消保存，请重试",
+            allowExclusiveCopy = false,
         )
         committed = true
+    } catch (e: StagingKeptException) {
+        keepTemp = true
+        throw e
     } finally {
-        if (!committed) LocalFileTree.deleteTempIfOwned(opened.file, opened.fileKey)
+        if (!committed && !keepTemp) LocalFileTree.deleteTempIfOwned(opened.file, opened.fileKey)
         opened.close()
     }
 }

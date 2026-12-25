@@ -171,6 +171,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     var localEntries by remember { mutableStateOf<List<LocalEntry>>(emptyList()) }
     var localLoading by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
+    val localLoadSeq = remember { AtomicInteger(0) }
     var selectedLocalPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     var renameTarget by remember { mutableStateOf<RenameTarget?>(null) }
@@ -223,18 +224,21 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
 
     suspend fun loadLocal(path: String) {
+        val seq = localLoadSeq.incrementAndGet()
         localLoading = true
         localError = null
         try {
-            localEntries = withContext(Dispatchers.IO) { LocalFileTree.list(File(path)) }
+            val entries = withContext(Dispatchers.IO) { LocalFileTree.list(File(path)) }
+            if (seq != localLoadSeq.get()) return
+            localEntries = entries
             localPath = path
             selectedLocalPaths = emptySet()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            localError = context.userErrorText(e)
+            if (seq == localLoadSeq.get()) localError = context.userErrorText(e)
         } finally {
-            localLoading = false
+            if (seq == localLoadSeq.get()) localLoading = false
         }
     }
 
@@ -540,6 +544,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             expectedTarget = expectedTarget,
                         )
                     }
+                } catch (e: PartialCommitException) {
+                    throw e
                 } catch (e: Exception) {
                     // 明确未提交（冲突/目标为链接或目录/临时文件被替换/移动失败）：只清理本次记录
                     if (!r.acknowledgeCommit(id)) {

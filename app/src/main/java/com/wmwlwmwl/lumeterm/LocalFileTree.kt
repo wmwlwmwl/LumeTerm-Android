@@ -1,5 +1,6 @@
 package com.wmwlwmwl.lumeterm
 
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.ErrnoException
 import android.system.Os
@@ -21,6 +22,12 @@ import java.util.UUID
 
 /** 临时文件在提交前被替换，不能按路径删除或提交 */
 class TempReplacedException(message: String) : IOException(message)
+
+/** 目标可能已创建但内容未确认完整，需要保留待确认记录供用户核对 */
+class PartialCommitException(message: String, cause: Throwable) : IOException(message, cause)
+
+/** 平台无法保证原子不替换提交，暂存文件已保留，调用方不要删除 */
+class StagingKeptException(message: String) : IOException(message)
 
 class TempOutput(
     val file: File,
@@ -52,8 +59,20 @@ private val isAndroidRuntime: Boolean =
     System.getProperty("java.vm.name")?.contains("Dalvik", ignoreCase = true) == true ||
         System.getProperty("java.vendor")?.contains("Android", ignoreCase = true) == true
 
-private fun statModifiedAt(stat: android.system.StructStat): Long =
+@android.annotation.TargetApi(27)
+private fun statModifiedAtApi27(stat: android.system.StructStat): Long =
     stat.st_mtim.tv_sec * 1000L + stat.st_mtim.tv_nsec / 1_000_000L
+
+private fun statModifiedAt(stat: android.system.StructStat, path: File): Long =
+    if (Build.VERSION.SDK_INT >= 27) {
+        statModifiedAtApi27(stat)
+    } else {
+        // shortcut: API 26 的 StructStat 没有 st_mtim，退回 NIO 读取；平台仍只提供秒级精度时无法区分同秒改写
+        runCatching {
+            Files.readAttributes(path.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                .lastModifiedTime().toMillis()
+        }.getOrElse { stat.st_mtime * 1000L }
+    }
 
 /** 直接读 fd 的输入流，配合目录 fd 相对打开，避免按路径跟随被替换的祖先目录 */
 private class FdInputStream(private val fd: FileDescriptor) : InputStream() {
@@ -412,7 +431,7 @@ object LocalFileTree {
             return LocalTargetState(
                 fileKey = FileIdentity(stat.st_dev, stat.st_ino),
                 size = stat.st_size,
-                modifiedAt = statModifiedAt(stat),
+                modifiedAt = statModifiedAt(stat, path),
                 mode = stat.st_mode and 0x1FF,
             )
         }
@@ -438,6 +457,7 @@ object LocalFileTree {
         expectedKey: Any? = null,
         expectedTarget: LocalTargetState? = null,
         changedMessage: String = "目标在传输期间发生变化，已取消覆盖，请重试",
+        allowExclusiveCopy: Boolean = true,
     ) {
         val parent = target.parentFile ?: throw IOException("无法写入该目录")
         requireSafeChildName(target.name)
@@ -451,7 +471,7 @@ object LocalFileTree {
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：${target.name}")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")
         if (!overwrite) {
-            commitNoReplace(temp, target, expectedKey)
+            commitNoReplace(temp, target, expectedKey, allowExclusiveCopy)
             return
         }
         // shortcut: 平台无 renameat2 条件替换；复核与原子替换之间目标仍可能被并发修改，升级需 renameat2(RENAME_EXCHANGE)
@@ -466,8 +486,8 @@ object LocalFileTree {
         }
     }
 
-    /** 原子不替换提交：优先硬链接（link(2) 目标存在即 EEXIST），不支持硬链接的存储退回原子移动发布完整文件 */
-    private fun commitNoReplace(temp: File, target: File, expectedKey: Any?) {
+    /** 原子不替换提交：优先硬链接（link(2) 目标存在即 EEXIST）；不支持硬链接时按调用方策略独占创建或保留暂存文件失败 */
+    private fun commitNoReplace(temp: File, target: File, expectedKey: Any?, allowExclusiveCopy: Boolean) {
         val targetPath = target.toPath()
         try {
             Files.createLink(targetPath, temp.toPath())
@@ -477,24 +497,126 @@ object LocalFileTree {
             deleteTemp(temp, expectedKey)
             throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
         } catch (e: UnsupportedOperationException) {
-            // 存储不支持硬链接，退回原子移动
+            // 存储不支持硬链接，走独占创建或失败关闭
         } catch (e: IOException) {
             if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
                 deleteTemp(temp, expectedKey)
                 throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
             }
         }
-        // shortcut: 平台无 renameat2(RENAME_NOREPLACE)；先复核目标不存在，再原子移动发布完整文件，复核与移动之间目标仍可能被并发创建
-        if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+        if (!allowExclusiveCopy) {
+            throw StagingKeptException("存储不支持原子不替换提交，已保留暂存文件：${temp.name}")
+        }
+        commitExclusiveCopy(temp, target, expectedKey)
+    }
+
+    /**
+     * CREATE_NEW（O_EXCL）原子占用目标名后复制内容，目标存在时原子失败，不替换并发目标。
+     * Android 上以 0600 创建目标，复制完成后按临时文件权限 fchmod，并按钉住 fd 的 fstat 身份复核目标路径。
+     * shortcut: 复制期间目标名已存在但内容未完整，权限保持 0600 避免其他主体读取；失败时保留目标并提示核对
+     */
+    internal fun commitExclusiveCopy(temp: File, target: File, expectedKey: Any? = null) {
+        val targetPath = target.toPath()
+        if (isAndroidRuntime) {
+            val tempMode = runCatching { Os.stat(temp.path) }.getOrNull()?.let { it.st_mode and 0x1FF }
+            val fd = try {
+                Os.open(
+                    target.path,
+                    OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_WRONLY or
+                        OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC,
+                    OsConstants.S_IRUSR or OsConstants.S_IWUSR,
+                )
+            } catch (e: ErrnoException) {
+                deleteTemp(temp, expectedKey)
+                if (e.errno == OsConstants.EEXIST) {
+                    throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
+                }
+                throw IOException("无法替换文件，已保留原文件", e)
+            }
+            val pin = try {
+                Os.dup(fd)
+            } catch (e: ErrnoException) {
+                runCatching { Os.close(fd) }
+                deleteTemp(temp, expectedKey)
+                if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                    throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+                }
+                throw IOException("无法替换文件，已保留原文件", e)
+            }
+            val createdStat = try {
+                Os.fstat(pin)
+            } catch (e: ErrnoException) {
+                runCatching { Os.close(fd) }
+                runCatching { Os.close(pin) }
+                deleteTemp(temp, expectedKey)
+                if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                    throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+                }
+                throw IOException("无法替换文件，已保留原文件", e)
+            }
+            try {
+                Files.newInputStream(temp.toPath(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        var offset = 0
+                        while (offset < read) {
+                            val written = try {
+                                Os.write(fd, buffer, offset, read - offset)
+                            } catch (e: ErrnoException) {
+                                throw IOException("无法替换文件，已保留原文件", e)
+                            } catch (e: InterruptedIOException) {
+                                continue
+                            }
+                            if (written <= 0) throw IOException("无法替换文件，已保留原文件")
+                            offset += written
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runCatching { Os.close(fd) }
+                runCatching { Os.close(pin) }
+                deleteTemp(temp, expectedKey)
+                if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                    throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+                }
+                throw IOException("无法替换文件，已保留原文件", e)
+            }
+            if (tempMode != null) runCatching { Os.fchmod(fd, tempMode) }
+            try {
+                Os.close(fd)
+            } catch (e: ErrnoException) {
+                runCatching { Os.close(pin) }
+                deleteTemp(temp, expectedKey)
+                throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+            }
+            val current = runCatching { Os.lstat(target.path) }.getOrNull()
+            val stillOurs = current != null &&
+                (current.st_mode and OsConstants.S_IFMT) == OsConstants.S_IFREG &&
+                current.st_dev == createdStat.st_dev && current.st_ino == createdStat.st_ino
+            runCatching { Os.close(pin) }
             deleteTemp(temp, expectedKey)
-            throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}")
+            if (!stillOurs) {
+                throw IOException("目标在写入期间被替换，已取消提交：${target.name}")
+            }
+            return
         }
         try {
-            Files.move(temp.toPath(), targetPath, StandardCopyOption.ATOMIC_MOVE)
+            Files.newOutputStream(targetPath, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { out ->
+                Files.copy(temp.toPath(), out)
+            }
+        } catch (e: FileAlreadyExistsException) {
+            deleteTemp(temp, expectedKey)
+            throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
         } catch (e: IOException) {
             deleteTemp(temp, expectedKey)
+            if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+            }
             throw IOException("无法替换文件，已保留原文件", e)
         }
+        deleteTemp(temp, expectedKey)
     }
 }
 
@@ -524,12 +646,13 @@ class LocalDirHandle internal constructor(
                         throw IOException("无法读取目录：${dir.absolutePath}", e)
                     }
                     val mode = stat.st_mode and OsConstants.S_IFMT
+                    val child = File(dir, name)
                     LocalEntry(
-                        path = File(dir, name).absolutePath,
+                        path = child.absolutePath,
                         name = name,
                         isDir = mode == OsConstants.S_IFDIR,
                         size = if (mode == OsConstants.S_IFREG) stat.st_size else 0L,
-                        modifiedAt = statModifiedAt(stat),
+                        modifiedAt = statModifiedAt(stat, child),
                         isLink = mode == OsConstants.S_IFLNK,
                         fileKey = FileIdentity(stat.st_dev, stat.st_ino),
                     )

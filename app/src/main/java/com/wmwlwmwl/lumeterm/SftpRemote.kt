@@ -345,6 +345,7 @@ class SftpRemote(
         val oldAttrs = lstatOrNull(ch, oldPath) ?: throw IOException("文件不存在")
         val newName = newPath.substringAfterLast('/')
         if (oldAttrs.isLink) throw IOException("不支持重命名符号链接：${oldPath.substringAfterLast('/')}")
+        if (!oldAttrs.isDir && !oldAttrs.isReg) throw IOException("不支持重命名特殊文件：${oldPath.substringAfterLast('/')}")
         if (lstatOrNull(ch, newPath) != null) throw IOException("已存在同名文件或文件夹：$newName")
         if (oldAttrs.isDir) {
             // 目录无法硬链接：先用 mkdir 原子占位，再 rename 覆盖自己的空目录占位；目标被他人替换时 rename 失败
@@ -365,17 +366,16 @@ class SftpRemote(
             }
         } else {
             // 文件：hardlink 原子不替换创建新名称；再把旧名称原子移到随机临时名并核对，避免删除并发保存的新版本
-            // shortcut: 仅对不超过 1 MiB 的文件在副作用前读取并复核内容指纹；更大文件只比较属性，无法识别同秒同大小同权限的并发替换，避免普通重命名隐式下载整个文件
-            val oldHash = if (oldAttrs.size <= RENAME_HASH_LIMIT) {
-                try {
-                    hashChannel(ch, oldPath) ?: throw IOException("无法读取文件内容，已取消重命名")
-                } catch (e: IOException) {
-                    throw e
-                } catch (e: Exception) {
-                    throw IOException("无法读取文件内容，已取消重命名", e)
-                }
-            } else {
-                null
+            // shortcut: 仅对不超过 1 MiB 的文件在副作用前读取并复核内容指纹；更大文件在修改名称前明确拒绝，避免普通重命名隐式下载整个文件
+            if (oldAttrs.size > RENAME_HASH_LIMIT) {
+                throw IOException("文件超过 1 MiB，重命名需要内容校验，已取消")
+            }
+            val oldHash = try {
+                hashChannel(ch, oldPath) ?: throw IOException("无法读取文件内容，已取消重命名")
+            } catch (e: IOException) {
+                throw e
+            } catch (e: Exception) {
+                throw IOException("无法读取文件内容，已取消重命名", e)
             }
             try {
                 ch.hardlink(quoteRemotePath(oldPath), quoteRemotePath(newPath))
@@ -684,7 +684,7 @@ class SftpRemote(
     }
 
     /** SFTP v3 属性无 inode：比较属性，小文件再比较内容指纹，确认两个名称仍指向同一版本 */
-    private fun sameRemoteFile(ch: ChannelSftp, a: String, b: String, expectedHash: String?): Boolean {
+    private fun sameRemoteFile(ch: ChannelSftp, a: String, b: String, expectedHash: String): Boolean {
         val attrsA = lstatOrNull(ch, a) ?: return false
         val attrsB = lstatOrNull(ch, b) ?: return false
         if (!attrsA.isReg || !attrsB.isReg || attrsA.isLink || attrsB.isLink || attrsA.isDir || attrsB.isDir) return false
@@ -693,7 +693,6 @@ class SftpRemote(
         ) {
             return false
         }
-        if (expectedHash == null) return true
         val hashA = runCatching { hashChannel(ch, a) }.getOrNull() ?: return false
         val hashB = runCatching { hashChannel(ch, b) }.getOrNull() ?: return false
         return hashA == expectedHash && hashB == expectedHash
