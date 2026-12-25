@@ -75,6 +75,8 @@ internal fun FileEditorScreen(
     var loadFatal by remember(target) { mutableStateOf(false) }
     var decoded by remember(target) { mutableStateOf<DecodedText?>(null) }
     var stamp by remember(target) { mutableStateOf<FileStamp?>(null) }
+    var localState by remember(target) { mutableStateOf<LocalTargetState?>(null) }
+    var remoteState by remember(target) { mutableStateOf<RemoteTargetState?>(null) }
     var stampUnverified by remember(target) { mutableStateOf(false) }
     var dirty by remember(target) { mutableStateOf(false) }
     var saving by remember(target) { mutableStateOf(false) }
@@ -99,29 +101,40 @@ internal fun FileEditorScreen(
             withContext(Dispatchers.IO) { EditorLanguages.ensureLoaded(context) }
             val bytes: ByteArray
             val newStamp: FileStamp?
+            var newLocalState: LocalTargetState? = null
+            var newRemoteState: RemoteTargetState? = null
             if (target.pane == Pane.Local) {
-                val result = withContext(Dispatchers.IO) { readLocalTextFile(File(target.path)) }
+                val file = File(target.path)
+                val result = withContext(Dispatchers.IO) { readLocalTextFile(file) }
                 bytes = result.first
                 newStamp = result.second
+                val state = withContext(Dispatchers.IO) { LocalFileTree.targetState(file, followLinks = true) }
+                if (state == null || FileStamp(state.size, state.modifiedAt) != result.second) {
+                    throw IOException("文件在读取过程中被修改，请重试")
+                }
+                newLocalState = state
             } else {
                 val r = remote ?: throw IOException("SFTP 未连接")
-                var loaded: Pair<ByteArray, FileStamp?>? = null
+                var loaded: Triple<ByteArray, FileStamp, RemoteTargetState>? = null
                 for (attempt in 0 until 2) {
-                    val before = r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
+                    val before = r.statState(target.path)
                     val data = r.readBytes(target.path, MAX_EDIT_BYTES.toLong())
-                    val after = r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
+                    val after = r.statState(target.path)
                     if (before != null && before == after) {
-                        loaded = data to after
+                        loaded = Triple(data, FileStamp(after.size, after.modifiedAt), after)
                         break
                     }
                 }
                 val result = loaded ?: throw IOException("文件在读取过程中被修改，请重试")
                 bytes = result.first
                 newStamp = result.second
+                newRemoteState = result.third
             }
             val d = withContext(Dispatchers.IO) { decodeText(bytes) }
             decoded = d
             stamp = newStamp
+            localState = newLocalState
+            remoteState = newRemoteState
             stampUnverified = false
             dirty = false
         } catch (e: CancellationException) {
@@ -187,38 +200,54 @@ internal fun FileEditorScreen(
                 if (bytes.size > MAX_EDIT_BYTES) throw IOException("文件超过 2 MB，无法保存")
                 var conflictDetected = false
                 var remoteCommitId: String? = null
+                var newStamp: FileStamp? = null
+                var newLocalState: LocalTargetState? = null
+                var newRemoteState: RemoteTargetState? = null
+                val expectedLocal = if (force) null else localState
+                val expectedRemote = if (force) null else remoteState
                 // 冲突检查与写入放在同一 IO 块，缩小检查后被外部修改的窗口；写入不可取消，避免半截文件
-                val newStamp = withContext(NonCancellable + Dispatchers.IO) {
+                withContext(NonCancellable + Dispatchers.IO) {
                     if (!force) {
                         val changed = if (target.pane == Pane.Local) {
-                            localStamp(File(target.path)) != stamp
+                            val current = LocalFileTree.targetState(File(target.path), followLinks = true)
+                            current?.let { FileStamp(it.size, it.modifiedAt) } != stamp || current != expectedLocal
                         } else {
-                            val current = remote?.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
-                            current != stamp
+                            val currentState = remote?.statState(target.path)
+                            val current = currentState?.let { FileStamp(it.size, it.modifiedAt) }
+                            current != stamp || currentState != expectedRemote
                         }
                         if (changed) {
                             conflictDetected = true
-                            return@withContext null
+                            return@withContext
                         }
                     }
                     if (target.pane == Pane.Local) {
                         val file = File(target.path)
-                        writeLocalTextFile(file, bytes)
-                        // 写入已提交；回读内容与本次写入一致且读取前后文件戳一致才作为已核验基线
-                        runCatching {
+                        writeLocalTextFile(file, bytes, expectedState = expectedLocal)
+                        // 写入已提交；回读内容与本次写入一致且读取前后文件状态一致才作为已核验基线
+                        val verified = runCatching {
                             val (content, readStamp) = readLocalTextFile(file)
-                            if (content.contentEquals(bytes)) readStamp else null
+                            val state = LocalFileTree.targetState(file, followLinks = true)
+                            if (content.contentEquals(bytes) && state != null && FileStamp(state.size, state.modifiedAt) == readStamp) state else null
                         }.getOrNull()
+                        if (verified != null) {
+                            newStamp = FileStamp(verified.size, verified.modifiedAt)
+                            newLocalState = verified
+                        }
                     } else {
                         val r = remote ?: throw IOException("SFTP 未连接")
-                        remoteCommitId = r.writeBytes(target.path, bytes, force)
-                        // 写入已提交；回读内容与本次写入一致且前后文件戳一致才作为已核验基线（远程戳只有秒级精度）
-                        runCatching {
-                            val before = r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
+                        remoteCommitId = r.writeBytes(target.path, bytes, force, expectedTarget = expectedRemote)
+                        // 写入已提交；回读内容与本次写入一致且前后状态一致才作为已核验基线（远程戳只有秒级精度）
+                        val verified = runCatching {
+                            val before = r.statState(target.path)
                             val content = r.readBytes(target.path, MAX_EDIT_BYTES.toLong())
-                            val after = r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
+                            val after = r.statState(target.path)
                             if (before != null && before == after && content.contentEquals(bytes)) after else null
                         }.getOrNull()
+                        if (verified != null) {
+                            newStamp = FileStamp(verified.size, verified.modifiedAt)
+                            newRemoteState = verified
+                        }
                     }
                 }
                 if (conflictDetected) {
@@ -228,6 +257,8 @@ internal fun FileEditorScreen(
                 }
                 val committedUnverified = newStamp == null
                 stamp = newStamp
+                localState = newLocalState
+                remoteState = newRemoteState
                 stampUnverified = committedUnverified
                 onSaved()
                 // 结果已交付页面后再清除待确认记录；页面在此之前销毁则保留记录供下次核对

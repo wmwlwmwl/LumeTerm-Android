@@ -418,6 +418,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             if (child.isDir) {
                 uploadLocalDir(r, File(child.path), target, progress, allowOverwrite)
             } else {
+                val expected = if (allowOverwrite) r.targetState(target) else null
                 val base = progress.done.get()
                 val commitId = r.uploadFile(
                     remotePath = target,
@@ -425,7 +426,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     openInput = { LocalFileTree.openInput(File(child.path)) },
                     cancelled = { progress.cancelled.get() },
                     onProgress = { progress.done.set(base + it) },
-                    overwrite = allowOverwrite,
+                    overwrite = expected != null,
+                    expectedTarget = expected,
                     onWarning = { progress.addWarning(it) },
                 )
                 if (!r.acknowledgeCommit(commitId)) {
@@ -444,6 +446,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         name: String,
         progress: TransferProgress,
         overwrite: Boolean,
+        expectedTarget: LocalTargetState? = null,
     ) {
         val safeName = requireSafeChildName(name)
         val target = File(dir, safeName)
@@ -482,7 +485,13 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             withContext(NonCancellable) {
                 try {
                     withContext(Dispatchers.IO) {
-                        LocalFileTree.commitTemp(tempFile, target, overwrite, expectedKey = tempKey)
+                        LocalFileTree.commitTemp(
+                            tempFile,
+                            target,
+                            overwrite,
+                            expectedKey = tempKey,
+                            expectedTarget = expectedTarget,
+                        )
                     }
                 } catch (e: PartialCommitException) {
                     throw e
@@ -531,7 +540,23 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 }
                 downloadRemoteDir(r, childRemote, dir, progress, allowOverwrite)
             } else {
-                downloadFileToLocal(r, childRemote, localDir, dirKey, safeName, progress, allowOverwrite)
+                val expected = if (allowOverwrite) {
+                    withContext(Dispatchers.IO) {
+                        LocalFileTree.findChild(localDir, safeName)?.let { LocalFileTree.targetState(it) }
+                    }
+                } else {
+                    null
+                }
+                downloadFileToLocal(
+                    r,
+                    childRemote,
+                    localDir,
+                    dirKey,
+                    safeName,
+                    progress,
+                    overwrite = expected != null,
+                    expectedTarget = expected,
+                )
             }
         }
     }
@@ -569,6 +594,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         }
         val label = entries.joinToString(", ") { it.name }.take(40)
         var existingTargets = emptySet<String>()
+        var existingStates = emptyMap<String, RemoteTargetState>()
         val proceed = {
             startTransfer(label, uploading = true) { progress ->
                 progress.total.set(if (entries.any { it.isDir }) 0L else entries.sumOf { it.size })
@@ -579,6 +605,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     if (entry.isDir) {
                         uploadLocalDir(r, source, targetPath, progress, overwrite)
                     } else {
+                        val expected = existingStates[targetPath]
                         val base = progress.done.get()
                         val commitId = r.uploadFile(
                             remotePath = targetPath,
@@ -586,7 +613,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             openInput = { LocalFileTree.openInput(source) },
                             cancelled = { progress.cancelled.get() },
                             onProgress = { progress.done.set(base + it) },
-                            overwrite = overwrite,
+                            overwrite = expected != null,
+                            expectedTarget = expected,
                             onWarning = { progress.addWarning(it) },
                         )
                         if (!r.acknowledgeCommit(commitId)) {
@@ -615,6 +643,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 return@launch
             }
             existingTargets = existing.map { it.second }.toSet()
+            existingStates = existing.mapNotNull { (_, path, stat) ->
+                stat.targetState?.let { path to it }
+            }.toMap()
             if (existing.isNotEmpty()) {
                 pendingOverwrite = OverwritePrompt(
                     name = existing.first().first.name,
@@ -653,6 +684,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         }
         val label = entries.joinToString(", ") { it.name }.take(40)
         var existingNames = emptySet<String>()
+        var existingStates = emptyMap<String, LocalTargetState>()
         val proceed = {
             startTransfer(label, uploading = false) { progress ->
                 progress.total.set(if (entries.any { it.isDir }) 0L else entries.sumOf { it.size })
@@ -669,7 +701,17 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         }
                         downloadRemoteDir(r, remoteFull, dir, progress, overwrite)
                     } else {
-                        downloadFileToLocal(r, remoteFull, targetDir, targetDirKey, safeName, progress, overwrite)
+                        val expected = existingStates[entry.name]
+                        downloadFileToLocal(
+                            r,
+                            remoteFull,
+                            targetDir,
+                            targetDirKey,
+                            safeName,
+                            progress,
+                            overwrite = expected != null,
+                            expectedTarget = expected,
+                        )
                     }
                 }
             }
@@ -681,6 +723,11 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 }
             }
             existingNames = existing.map { it.first.name }.toSet()
+            existingStates = withContext(Dispatchers.IO) {
+                existing.mapNotNull { (entry, file) ->
+                    if (entry.isDir) null else LocalFileTree.targetState(file)?.let { entry.name to it }
+                }.toMap()
+            }
             if (existing.isNotEmpty()) {
                 pendingOverwrite = OverwritePrompt(
                     name = existing.first().second.name,

@@ -40,6 +40,14 @@ class TempOutput(
     }
 }
 
+/** 用户确认覆盖或保存时本地目标的属性快照；提交前复核目标仍是同一文件且权限未变 */
+data class LocalTargetState(
+    val fileKey: Any?,
+    val size: Long,
+    val modifiedAt: Long,
+    val mode: Int?,
+)
+
 private data class TempFileKey(val dev: Long, val ino: Long)
 
 private val isAndroidRuntime: Boolean =
@@ -277,13 +285,36 @@ object LocalFileTree {
             null
         }
 
+    /** 读取已有普通文件的状态快照；不存在、符号链接（未要求跟随）或目录返回 null */
+    fun targetState(file: File, followLinks: Boolean = false): LocalTargetState? {
+        val path = if (followLinks && Files.isSymbolicLink(file.toPath())) {
+            runCatching { file.toPath().toRealPath().toFile() }.getOrNull() ?: return null
+        } else {
+            file
+        }
+        val attrs = try {
+            Files.readAttributes(path.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (e: IOException) {
+            return null
+        }
+        if (attrs.isSymbolicLink || !attrs.isRegularFile) return null
+        return LocalTargetState(attrs.fileKey(), attrs.size(), attrs.lastModifiedTime().toMillis(), fileMode(path))
+    }
+
     /** 尽力把临时文件权限恢复为原文件权限；失败时保留临时文件当前权限 */
     fun applyTempMode(output: TempOutput, mode: Int?) {
         if (mode == null) return
         runCatching { output.setMode(mode) }
     }
 
-    fun commitTemp(temp: File, target: File, overwrite: Boolean = true, expectedKey: Any? = null) {
+    fun commitTemp(
+        temp: File,
+        target: File,
+        overwrite: Boolean = true,
+        expectedKey: Any? = null,
+        expectedTarget: LocalTargetState? = null,
+        changedMessage: String = "目标在传输期间发生变化，已取消覆盖，请重试",
+    ) {
         val parent = target.parentFile ?: throw IOException("无法写入该目录")
         requireSafeChildName(target.name)
         if (temp.parentFile?.canonicalFile != parent.canonicalFile) throw IOException("临时文件位置不正确")
@@ -295,6 +326,9 @@ object LocalFileTree {
         }
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：${target.name}")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")
+        if (overwrite && expectedTarget != null && targetState(target) != expectedTarget) {
+            throw IOException(changedMessage)
+        }
         if (!overwrite) {
             commitNoReplace(temp, target, expectedKey)
             return
@@ -330,7 +364,7 @@ object LocalFileTree {
 
     /**
      * CREATE_NEW（O_EXCL）原子占用目标名后复制内容。
-     * Android 上先以仅所有者读写创建目标，内容完整后再放开读取权限，避免其他进程读到空文件或半截内容。
+     * Android 上以仅所有者读写（0600）创建目标，与硬链接提交权限一致，避免其他进程读到空文件或半截内容。
      * shortcut: 无法证明路径仍指向本次打开的文件，失败时不按路径删除目标，保留并提示核对；升级需 renameat2(RENAME_NOREPLACE) 等原子不替换提交
      */
     internal fun commitExclusiveCopy(temp: File, target: File, expectedKey: Any? = null) {
@@ -370,8 +404,6 @@ object LocalFileTree {
                         }
                     }
                 }
-                // 内容完整后再放开其他主体读取；fchmod 失败时保留仅所有者可读写的保守权限
-                runCatching { Os.fchmod(fd, 0x1A4) }
             } catch (e: Exception) {
                 runCatching { Os.close(fd) }
                 deleteTemp(temp, expectedKey)
@@ -380,7 +412,12 @@ object LocalFileTree {
                 }
                 throw IOException("无法替换文件，已保留原文件", e)
             }
-            runCatching { Os.close(fd) }
+            try {
+                Os.close(fd)
+            } catch (e: ErrnoException) {
+                deleteTemp(temp, expectedKey)
+                throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+            }
             deleteTemp(temp, expectedKey)
             return
         }

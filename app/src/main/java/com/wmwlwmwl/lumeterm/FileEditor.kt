@@ -198,7 +198,7 @@ fun readLocalTextFile(file: File): Pair<ByteArray, FileStamp> {
 fun localStamp(file: File): FileStamp? =
     if (file.exists()) FileStamp(file.length(), file.lastModified()) else null
 
-fun writeLocalTextFile(file: File, bytes: ByteArray) {
+fun writeLocalTextFile(file: File, bytes: ByteArray, expectedState: LocalTargetState? = null) {
     // 符号链接编辑：写到真实目标，避免 rename 把链接本身替换成普通文件
     val target = if (Files.isSymbolicLink(file.toPath())) {
         runCatching { file.toPath().toRealPath().toFile() }
@@ -207,13 +207,20 @@ fun writeLocalTextFile(file: File, bytes: ByteArray) {
         file
     }
     val parent = target.parentFile ?: throw IOException("无法写入该目录")
-    val mode = LocalFileTree.fileMode(target)
+    val expected = expectedState ?: LocalFileTree.targetState(target)
     val opened = LocalFileTree.openTempOutput(parent, target.name)
     var committed = false
     try {
         opened.stream.use { it.write(bytes) }
-        LocalFileTree.applyTempMode(opened, mode)
-        LocalFileTree.commitTemp(opened.file, target, overwrite = true, expectedKey = opened.fileKey)
+        LocalFileTree.applyTempMode(opened, expected?.mode)
+        LocalFileTree.commitTemp(
+            opened.file,
+            target,
+            overwrite = true,
+            expectedKey = opened.fileKey,
+            expectedTarget = expected,
+            changedMessage = "目标在保存期间发生变化，已取消保存，请重试",
+        )
         committed = true
     } finally {
         if (!committed) LocalFileTree.deleteTempIfOwned(opened.file, opened.fileKey)

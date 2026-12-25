@@ -33,7 +33,32 @@ data class RemoteEntry(
     val permissions: Int,
 )
 
-data class RemoteStat(val size: Long, val modifiedAt: Long, val isDir: Boolean = false, val isLink: Boolean = false)
+data class RemoteStat(
+    val size: Long,
+    val modifiedAt: Long,
+    val isDir: Boolean = false,
+    val isLink: Boolean = false,
+    val targetState: RemoteTargetState? = null,
+)
+
+/** 用户确认覆盖或保存时目标的属性快照；提交前复核目标仍是同一文件，避免覆盖预检后被换入的继任文件 */
+data class RemoteTargetState(
+    val size: Long,
+    val modifiedAt: Long,
+    val permissions: Int,
+    val uid: Int,
+    val gid: Int,
+) {
+    companion object {
+        fun from(attrs: SftpATTRS) = RemoteTargetState(
+            size = attrs.size,
+            modifiedAt = attrs.mTime.toLong() * 1000L,
+            permissions = attrs.permissions,
+            uid = attrs.getUId(),
+            gid = attrs.getGId(),
+        )
+    }
+}
 
 private const val DEFAULT_FILE_PERMS = 0x180 // 0600，新文件保守权限
 private const val STAGING_DIR_PERMS = 0x1C0 // 0700
@@ -158,7 +183,29 @@ class SftpRemote(
     }
 
     suspend fun lstat(path: String): RemoteStat? = withChannel { ch ->
-        lstatOrNull(ch, path)?.let { RemoteStat(it.size, it.mTime.toLong() * 1000L, it.isDir, it.isLink) }
+        lstatOrNull(ch, path)?.let { attrs ->
+            RemoteStat(
+                attrs.size,
+                attrs.mTime.toLong() * 1000L,
+                attrs.isDir,
+                attrs.isLink,
+                attrs.takeIf { !it.isLink && !it.isDir }?.let { RemoteTargetState.from(it) },
+            )
+        }
+    }
+
+    suspend fun targetState(path: String): RemoteTargetState? = withChannel { ch ->
+        lstatOrNull(ch, path)?.takeIf { !it.isLink && !it.isDir }?.let { RemoteTargetState.from(it) }
+    }
+
+    /** 跟随符号链接读取目标状态，供编辑器保存前复核真实目标 */
+    suspend fun statState(path: String): RemoteTargetState? = withChannel { ch ->
+        try {
+            val attrs = ch.stat(quoteRemotePath(path))
+            if (attrs.isDir) null else RemoteTargetState.from(attrs)
+        } catch (e: SftpException) {
+            if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) null else throw e
+        }
     }
 
     suspend fun readBytes(path: String, maxBytes: Long): ByteArray = withChannel { ch ->
@@ -184,9 +231,20 @@ class SftpRemote(
     }
 
     /** 返回本次提交凭据，页面收到结果后用它调用 [acknowledgeCommit] */
-    suspend fun writeBytes(path: String, bytes: ByteArray, force: Boolean = false): String = withChannel { ch ->
+    suspend fun writeBytes(
+        path: String,
+        bytes: ByteArray,
+        force: Boolean = false,
+        expectedTarget: RemoteTargetState? = null,
+    ): String = withChannel { ch ->
         // 符号链接编辑：写到真实目标，避免 rename 把链接本身替换成普通文件
         val target = runCatching { ch.realpath(path) }.getOrDefault(path)
+        if (expectedTarget != null) {
+            val current = lstatOrNull(ch, target)
+            if (current == null || current.isLink || current.isDir || RemoteTargetState.from(current) != expectedTarget) {
+                throw IOException("目标在保存期间发生变化，已取消保存，请重试")
+            }
+        }
         val monitor = progressMonitor({ false }) {}
         var stagingDir: String? = null
         var tempPath: String? = null
@@ -201,16 +259,23 @@ class SftpRemote(
             val latest = lstatOrNull(ch, target)
             if (latest == null) {
                 // 仅用户明确确认强制保存时允许重新创建已删除的文件
+                if (expectedTarget != null) throw IOException("目标在保存期间发生变化，已取消保存，请重试")
                 if (!force) throw IOException("目标文件不存在，已取消保存")
                 chmodOrFail(ch, temp, DEFAULT_FILE_PERMS, "无法保留原文件权限，已取消保存")
             } else {
                 if (latest.isLink || latest.isDir) throw IOException("目标已变为符号链接或文件夹，已取消保存")
+                if (expectedTarget != null && RemoteTargetState.from(latest) != expectedTarget) {
+                    throw IOException("目标在保存期间发生变化，已取消保存，请重试")
+                }
                 applyOwnerAndPerms(ch, temp, latest, "无法保留原文件所有者或权限，已取消保存")
             }
             // shortcut: SFTP 无法原子地按当前所有者与权限替换，提交前复核；复核与 rename 之间被修改仍有极小窗口
             val beforeCommit = lstatOrNull(ch, target)
             if (beforeCommit?.isLink == true || beforeCommit?.isDir == true) {
                 throw IOException("目标已变为符号链接或文件夹，已取消保存")
+            }
+            if (expectedTarget != null && (beforeCommit == null || RemoteTargetState.from(beforeCommit) != expectedTarget)) {
+                throw IOException("目标在保存期间发生变化，已取消保存，请重试")
             }
             if (!sameFileState(latest, beforeCommit)) throw IOException("目标在保存期间发生变化，已取消保存，请重试")
             val commitId = markPendingCommitBlocking(target, PENDING_SIDE_REMOTE)
@@ -264,6 +329,7 @@ class SftpRemote(
         cancelled: () -> Boolean,
         onProgress: (Long) -> Unit,
         overwrite: Boolean = true,
+        expectedTarget: RemoteTargetState? = null,
         onWarning: (String) -> Unit = {},
     ): String = withChannel { ch ->
         if (cancelled()) throw CancellationException("cancelled")
@@ -276,6 +342,9 @@ class SftpRemote(
         if (existing?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：$name")
         if (existing?.isDir == true) throw IOException("已存在同名文件夹：$name")
         if (!overwrite && existing != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
+        if (overwrite && expectedTarget != null && (existing == null || RemoteTargetState.from(existing) != expectedTarget)) {
+            throw IOException("目标在传输期间发生变化，已取消覆盖，请重试")
+        }
         val monitor = progressMonitor(cancelled, onProgress)
         var stagingDir: String? = null
         var tempPath: String? = null
@@ -296,6 +365,9 @@ class SftpRemote(
             if (latest?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：$name")
             if (latest?.isDir == true) throw IOException("已存在同名文件夹：$name")
             if (!overwrite && latest != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
+            if (overwrite && expectedTarget != null && (latest == null || RemoteTargetState.from(latest) != expectedTarget)) {
+                throw IOException("目标在传输期间发生变化，已取消覆盖，请重试")
+            }
             if (latest != null) {
                 applyOwnerAndPerms(ch, temp, latest, "无法保留原文件所有者或权限，已取消上传")
             } else {
@@ -307,6 +379,9 @@ class SftpRemote(
             if (beforeCommit?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：$name")
             if (beforeCommit?.isDir == true) throw IOException("已存在同名文件夹：$name")
             if (!overwrite && beforeCommit != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
+            if (overwrite && expectedTarget != null && (beforeCommit == null || RemoteTargetState.from(beforeCommit) != expectedTarget)) {
+                throw IOException("目标在传输期间发生变化，已取消覆盖，请重试")
+            }
             if (!sameFileState(latest, beforeCommit)) {
                 throw IOException("目标在传输期间发生变化，已取消上传，请重试")
             }

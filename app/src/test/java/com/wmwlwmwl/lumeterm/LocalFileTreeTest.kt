@@ -1,6 +1,7 @@
 package com.wmwlwmwl.lumeterm
 
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
@@ -138,6 +139,39 @@ class LocalFileTreeTest {
             assertEquals("replacement", opened.file.readText())
             assertFalse(File(root, "a.txt").exists())
             opened.close()
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun targetStateMatchesFileStamp() {
+        val root = Files.createTempDirectory("lumeterm-local-state").toFile()
+        try {
+            val file = File(root, "a.txt").apply { writeText("hello") }
+            val state = LocalFileTree.targetState(file)
+            assertTrue(state != null)
+            assertEquals(file.length(), state!!.size)
+            assertEquals(file.lastModified(), state.modifiedAt)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsChangedTargetWhenExpectedStateProvided() {
+        val root = Files.createTempDirectory("lumeterm-local-target").toFile()
+        try {
+            val target = File(root, "a.txt").apply { writeText("old") }
+            val expected = LocalFileTree.targetState(target)
+            assertTrue(expected != null)
+            val temp = LocalFileTree.createTempOutput(root, "a.txt").apply { writeText("new") }
+            target.writeText("changed")
+            assertFailsWith<IOException> {
+                LocalFileTree.commitTemp(temp, target, overwrite = true, expectedTarget = expected)
+            }
+            assertEquals("changed", target.readText())
+            assertTrue(temp.exists())
         } finally {
             root.deleteRecursively()
         }
