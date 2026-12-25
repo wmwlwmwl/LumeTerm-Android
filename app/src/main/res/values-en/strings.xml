@@ -467,6 +467,10 @@ Local data is unaffected.</string>
     <string name="sftp_transfer_uploading">Uploading: %1$s</string>
     <string name="sftp_transfer_downloading">Downloading: %1$s</string>
     <string name="sftp_transfer_done">Transfer complete: %1$s</string>
+    <string name="sftp_transfer_done_with_warning">Transfer complete: %1$s (%2$s)</string>
+    <string name="sftp_pending_commit_title">Previous transfer unconfirmed</string>
+    <string name="sftp_pending_commit_message">The previous transfer was interrupted during commit. This target may have been written; please verify: %1$s</string>
+    <string name="sftp_pending_commit_ack">Got it</string>
     <string name="sftp_transfer_cancelled">Transfer cancelled</string>
     <string name="sftp_transfer_cancelled_partial">Transfer cancelled; %1$d files completed</string>
     <string name="sftp_transfer_failed">Transfer failed: %1$s</string>

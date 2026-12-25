@@ -34,6 +34,7 @@ data class RemoteEntry(
 data class RemoteStat(val size: Long, val modifiedAt: Long, val isDir: Boolean = false, val isLink: Boolean = false)
 
 private const val DEFAULT_FILE_PERMS = 0x180 // 0600，新文件保守权限
+private const val OWNER_PERMS_MASK = 0x1C0 // 0700，替换时只保留所有者权限位，避免恢复组/其他用户的旧权限
 private const val STAGING_DIR_PERMS = 0x1C0 // 0700
 
 class SftpRemote(
@@ -190,16 +191,19 @@ class SftpRemote(
             stagingDir = dir
             tempPath = temp
             ch.put(ByteArrayInputStream(bytes), quoteRemotePath(temp), monitor, ChannelSftp.OVERWRITE)
-            // 写入后重读目标权限，避免恢复所有者在保存期间收紧的权限
+            // 写入后重读目标权限，只保留所有者权限位，避免恢复所有者在保存期间收紧的共享权限
             val latest = lstatOrNull(ch, target)
             if (latest?.isLink == true || latest?.isDir == true) throw IOException("目标已变为符号链接或文件夹，已取消保存")
-            val finalPerms = latest?.permissions ?: DEFAULT_FILE_PERMS
+            val finalPerms = (latest?.permissions ?: DEFAULT_FILE_PERMS) and OWNER_PERMS_MASK
             chmodOrFail(ch, temp, finalPerms, "无法保留原文件权限，已取消保存")
+            markPendingCommit(target)
             try {
                 ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
             } catch (e: Exception) {
+                if (isServerRejection(e)) clearPendingCommit()
                 throw replaceFailure(e)
             }
+            clearPendingCommit()
             tempPath = null
             runCatching { ch.rmdir(quoteRemotePath(dir)) }
             stagingDir = null
@@ -218,7 +222,9 @@ class SftpRemote(
         ch.mkdir(joinRemotePath(resolvedParent, name))
     }
 
-    suspend fun mkdirs(path: String) = withChannel { ch -> ensureRemoteDirs(ch, path) }
+    suspend fun mkdirs(path: String, exclusive: Boolean = false) = withChannel { ch ->
+        ensureRemoteDirs(ch, path, exclusive)
+    }
 
     suspend fun rename(oldPath: String, newPath: String) = withChannel { ch ->
         ch.rename(quoteRemotePath(oldPath), quoteRemotePath(newPath))
@@ -236,6 +242,7 @@ class SftpRemote(
         cancelled: () -> Boolean,
         onProgress: (Long) -> Unit,
         overwrite: Boolean = true,
+        onWarning: (String) -> Unit = {},
     ) = withChannel { ch ->
         if (cancelled()) throw CancellationException("cancelled")
         // 允许已导航的父目录本身是符号链接（解析到实际目录），但拒绝覆盖同名链接或目录
@@ -262,15 +269,16 @@ class SftpRemote(
                 ch.put(input, quoteRemotePath(temp), monitor, ChannelSftp.OVERWRITE)
             }
             if (cancelled()) throw CancellationException("cancelled")
-            // 写入后重读目标权限，避免恢复所有者在传输期间收紧的权限
+            // 写入后重读目标权限，只保留所有者权限位，避免恢复所有者在传输期间收紧的共享权限
             val latest = lstatOrNull(ch, target)
             if (latest?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：$name")
             if (latest?.isDir == true) throw IOException("已存在同名文件夹：$name")
             if (!overwrite && latest != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
-            val finalPerms = latest?.permissions ?: DEFAULT_FILE_PERMS
+            val finalPerms = (latest?.permissions ?: DEFAULT_FILE_PERMS) and OWNER_PERMS_MASK
             chmodOrFail(ch, temp, finalPerms, "无法保留原文件权限，已取消上传")
             if (cancelled()) throw CancellationException("cancelled")
             commitAttempted = true
+            markPendingCommit(target)
             try {
                 if (overwrite) {
                     ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
@@ -279,15 +287,26 @@ class SftpRemote(
                     ch.hardlink(quoteRemotePath(temp), quoteRemotePath(target))
                 }
             } catch (e: Exception) {
-                if (!overwrite && isServerRejection(e)) {
+                val rejected = isServerRejection(e)
+                if (rejected) clearPendingCommit()
+                if (!overwrite && rejected) {
                     val targetExists = runCatching { lstatOrNull(ch, target) }.getOrNull() != null
                     if (targetExists) throw IOException("目标在传输期间被创建，已取消覆盖：$name", e)
                     throw IOException("服务器无法保证不覆盖提交，已保留原文件", e)
                 }
                 throw replaceFailure(e)
             }
-            if (!overwrite) runCatching { ch.rm(quoteRemotePath(temp)) }
-            tempPath = null
+            clearPendingCommit()
+            if (!overwrite) {
+                // 只有删除成功才清除待清理路径；失败时保留提交成功状态并提示遗留的暂存文件
+                if (runCatching { ch.rm(quoteRemotePath(temp)) }.isSuccess) {
+                    tempPath = null
+                } else {
+                    onWarning("已上传，但暂存文件未能删除，请手动清理：$temp")
+                }
+            } else {
+                tempPath = null
+            }
             runCatching { ch.rmdir(quoteRemotePath(dir)) }
             stagingDir = null
         } catch (e: Exception) {
@@ -365,19 +384,35 @@ class SftpRemote(
         }
     }
 
-    private fun ensureRemoteDirs(ch: ChannelSftp, path: String) {
+    private fun ensureRemoteDirs(ch: ChannelSftp, path: String, exclusive: Boolean) {
         val name = path.substringAfterLast('/')
         if (name.isEmpty()) return
         val parent = parentRemotePath(path)
         val resolvedParent = runCatching { ch.realpath(parent) }.getOrDefault(parent)
-        if (lstatOrNull(ch, resolvedParent) == null) ensureRemoteDirs(ch, resolvedParent)
+        if (lstatOrNull(ch, resolvedParent) == null) ensureRemoteDirs(ch, resolvedParent, exclusive = false)
         val target = joinRemotePath(resolvedParent, name)
         val attrs = lstatOrNull(ch, target)
         when {
-            attrs == null -> ch.mkdir(target)
+            attrs == null -> try {
+                ch.mkdir(target)
+            } catch (e: SftpException) {
+                if (lstatOrNull(ch, target) != null) {
+                    throw IOException("目标文件夹在传输期间被创建，已取消覆盖：$name", e)
+                }
+                throw e
+            }
             attrs.isLink -> throw IOException("目标文件夹是符号链接，已拒绝写入：$name")
             !attrs.isDir -> throw IOException("已存在同名文件：$name")
+            exclusive -> throw IOException("目标文件夹在传输期间被创建，已取消覆盖：$name")
         }
+    }
+
+    private fun markPendingCommit(target: String) {
+        runCatching { store.savePendingCommit(conn.id, target) }
+    }
+
+    private fun clearPendingCommit() {
+        runCatching { store.savePendingCommit(conn.id, null) }
     }
 
     private fun deleteRecursive(ch: ChannelSftp, path: String) {

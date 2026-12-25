@@ -46,14 +46,20 @@ object LocalFileTree {
         return target
     }
 
-    fun ensureDir(dir: File, name: String): File {
+    fun ensureDir(dir: File, name: String, exclusive: Boolean = false): File {
         val target = File(dir, requireSafeChildName(name))
         if (target.exists()) {
             if (Files.isSymbolicLink(target.toPath())) throw IOException("目标文件夹是符号链接，已拒绝写入：$name")
             if (!target.isDirectory) throw IOException("已存在同名文件：$name")
+            if (exclusive) throw IOException("目标文件夹在传输期间被创建，已取消覆盖：$name")
             return target
         }
-        if (!target.mkdir()) throw IOException("创建文件夹失败：$name")
+        if (!target.mkdir()) {
+            if (exclusive && Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                throw IOException("目标文件夹在传输期间被创建，已取消覆盖：$name")
+            }
+            throw IOException("创建文件夹失败：$name")
+        }
         return target
     }
 
@@ -152,29 +158,24 @@ object LocalFileTree {
         commitExclusiveCopy(temp, target)
     }
 
-    /** CREATE_NEW（O_EXCL）原子占用目标名后复制内容；失败时只删除仍是本次创建的文件 */
+    /**
+     * CREATE_NEW（O_EXCL）原子占用目标名后复制内容。
+     * shortcut: 无法证明路径仍指向本次打开的文件，失败时不按路径删除目标，保留并提示核对；升级需 renameat2(RENAME_NOREPLACE) 等原子不替换提交
+     */
     internal fun commitExclusiveCopy(temp: File, target: File) {
         val targetPath = target.toPath()
         try {
             Files.newOutputStream(targetPath, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { out ->
-                val createdKey = runCatching {
-                    Files.readAttributes(targetPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
-                }.getOrNull()
-                try {
-                    Files.copy(temp.toPath(), out)
-                } catch (e: IOException) {
-                    val currentKey = runCatching {
-                        Files.readAttributes(targetPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
-                    }.getOrNull()
-                    if (createdKey != null && createdKey == currentKey) target.delete()
-                    throw e
-                }
+                Files.copy(temp.toPath(), out)
             }
         } catch (e: FileAlreadyExistsException) {
             temp.delete()
             throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
         } catch (e: IOException) {
             temp.delete()
+            if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                throw IOException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+            }
             throw IOException("无法替换文件，已保留原文件", e)
         }
         temp.delete()

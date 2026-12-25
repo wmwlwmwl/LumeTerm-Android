@@ -57,6 +57,9 @@ class LocalFileTreeTest {
             val dir = LocalFileTree.ensureDir(root, "folder")
             assertTrue(dir.isDirectory)
             assertEquals(dir, LocalFileTree.ensureDir(root, "folder"))
+            assertFailsWith<Exception> { LocalFileTree.ensureDir(root, "folder", exclusive = true) }
+            val exclusiveDir = LocalFileTree.ensureDir(root, "fresh-folder", exclusive = true)
+            assertTrue(exclusiveDir.isDirectory)
             assertFailsWith<Exception> { LocalFileTree.createTempOutput(root, "folder") }
             assertFailsWith<Exception> { LocalFileTree.commitTemp(File(root, "missing.tmp"), dir) }
         } finally {

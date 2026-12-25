@@ -286,6 +286,16 @@ class LocalStore(context: Context) {
         prefs.edit().putBoolean("migration_guide_dismissed", true).apply()
     }
 
+    fun loadPendingCommit(connId: String): String? =
+        prefs.getString("pending_commit_${connId.trim()}", null)?.takeIf { it.isNotBlank() }
+
+    fun savePendingCommit(connId: String, target: String?) {
+        val key = "pending_commit_${connId.trim()}"
+        val editor = prefs.edit()
+        if (target.isNullOrBlank()) editor.remove(key) else editor.putString(key, target)
+        editor.apply()
+    }
+
     fun loadTerminalFontSize() = prefs.getInt("terminal_font_size", 8)
 
     fun saveTerminalFontSize(size: Int) {

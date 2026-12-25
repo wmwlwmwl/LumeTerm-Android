@@ -202,15 +202,21 @@ internal fun FileEditorScreen(
                     if (target.pane == Pane.Local) {
                         val file = File(target.path)
                         writeLocalTextFile(file, bytes)
-                        // 写入已提交；只有文件戳与本次写入内容一致才作为已核验基线
-                        localStamp(file)?.takeIf { it.size == bytes.size.toLong() }
+                        // 写入已提交；回读内容与本次写入一致且读取前后文件戳一致才作为已核验基线
+                        runCatching {
+                            val (content, readStamp) = readLocalTextFile(file)
+                            if (content.contentEquals(bytes)) readStamp else null
+                        }.getOrNull()
                     } else {
                         val r = remote ?: throw IOException("SFTP 未连接")
                         r.writeBytes(target.path, bytes)
-                        // 写入已提交；此后的状态查询失败或大小不符不能当作保存失败，也不能当作已核验
-                        runCatching { r.stat(target.path) }.getOrNull()
-                            ?.takeIf { it.size == bytes.size.toLong() }
-                            ?.let { FileStamp(it.size, it.modifiedAt) }
+                        // 写入已提交；回读内容与本次写入一致且前后文件戳一致才作为已核验基线（远程戳只有秒级精度）
+                        runCatching {
+                            val before = r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
+                            val content = r.readBytes(target.path, MAX_EDIT_BYTES.toLong())
+                            val after = r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
+                            if (before != null && before == after && content.contentEquals(bytes)) after else null
+                        }.getOrNull()
                     }
                 }
                 if (conflictDetected) {
