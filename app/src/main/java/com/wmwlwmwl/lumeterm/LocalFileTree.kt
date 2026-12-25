@@ -1,8 +1,14 @@
 package com.wmwlwmwl.lumeterm
 
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import java.io.Closeable
 import java.io.File
+import java.io.FileDescriptor
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.io.OutputStream
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
@@ -18,7 +24,58 @@ class PartialCommitException(message: String, cause: Throwable) : IOException(me
 /** 临时文件在提交前被替换，不能按路径删除或提交 */
 class TempReplacedException(message: String) : IOException(message)
 
-class TempOutput(val file: File, val stream: OutputStream, val fileKey: Any)
+class TempOutput(
+    val file: File,
+    val stream: OutputStream,
+    val fileKey: Any,
+    private val pin: FileDescriptor? = null,
+) : Closeable {
+    override fun close() {
+        runCatching { stream.close() }
+        pin?.let { runCatching { Os.close(it) } }
+    }
+}
+
+private data class TempFileKey(val dev: Long, val ino: Long)
+
+private val isAndroidRuntime: Boolean =
+    System.getProperty("java.vm.name")?.contains("Dalvik", ignoreCase = true) == true ||
+        System.getProperty("java.vendor")?.contains("Android", ignoreCase = true) == true
+
+/** 直接写 fd 的输出流，配合 fstat 取得的文件身份，避免按路径重新打开或读取身份 */
+private class FdOutputStream(private val fd: FileDescriptor) : OutputStream() {
+    private var closed = false
+
+    override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (closed) throw IOException("流已关闭")
+        var offset = off
+        var remaining = len
+        while (remaining > 0) {
+            val written = try {
+                Os.write(fd, b, offset, remaining)
+            } catch (e: ErrnoException) {
+                throw IOException("写入临时文件失败", e)
+            } catch (e: InterruptedIOException) {
+                continue
+            }
+            if (written <= 0) throw IOException("写入临时文件失败")
+            offset += written
+            remaining -= written
+        }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        try {
+            Os.close(fd)
+        } catch (e: ErrnoException) {
+            throw IOException("关闭临时文件失败", e)
+        }
+    }
+}
 
 data class LocalEntry(
     val path: String,
@@ -130,14 +187,41 @@ object LocalFileTree {
     }
 
     /**
-     * 以 O_EXCL + NOFOLLOW 创建并打开临时文件，返回的流绑定本次创建的 inode，不按路径重新打开。
-     * shortcut: Java NIO 无法从打开的流读取文件身份，fileKey 在打开后立即按路径读取；打开与读取之间的极小窗口需 renameat2 等能力才能消除
+     * 以 O_EXCL + NOFOLLOW 创建并打开临时文件，返回的流绑定本次创建的文件，不按路径重新打开。
+     * Android 上用打开 fd 的 fstat 身份并保留一个 dup fd 钉住 inode，提交前按路径 lstat 复核；
+     * JVM 单测环境退回按路径读取 fileKey（仅测试用）。
      */
     fun openTempOutput(dir: File, name: String): TempOutput {
         val target = File(dir, requireSafeChildName(name))
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：$name")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：$name")
         val temp = File(dir, ".lumeterm-${System.nanoTime()}-${UUID.randomUUID().toString().replace("-", "")}.tmp")
+        if (isAndroidRuntime) {
+            val fd = try {
+                Os.open(
+                    temp.path,
+                    OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_WRONLY or
+                        OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC,
+                    OsConstants.S_IRUSR or OsConstants.S_IWUSR,
+                )
+            } catch (e: ErrnoException) {
+                throw IOException("无法创建临时文件：$name", e)
+            }
+            val pin = try {
+                Os.dup(fd)
+            } catch (e: ErrnoException) {
+                runCatching { Os.close(fd) }
+                throw IOException("无法读取临时文件身份：$name，已保留临时文件请核对：${temp.name}", e)
+            }
+            val stat = try {
+                Os.fstat(pin)
+            } catch (e: ErrnoException) {
+                runCatching { Os.close(fd) }
+                runCatching { Os.close(pin) }
+                throw IOException("无法读取临时文件身份：$name，已保留临时文件请核对：${temp.name}", e)
+            }
+            return TempOutput(temp, FdOutputStream(fd), TempFileKey(stat.st_dev, stat.st_ino), pin)
+        }
         val out = Files.newOutputStream(
             temp.toPath(),
             StandardOpenOption.CREATE_NEW,
@@ -149,10 +233,30 @@ object LocalFileTree {
                 ?: throw IOException("无法获取临时文件身份：$name")
         } catch (e: IOException) {
             runCatching { out.close() }
-            temp.delete()
-            throw IOException("无法读取临时文件身份：$name", e)
+            throw IOException("无法读取临时文件身份：$name，已保留临时文件请核对：${temp.name}", e)
         }
         return TempOutput(temp, out, key)
+    }
+
+    private fun tempKeyOf(temp: File): Any? =
+        if (isAndroidRuntime) {
+            runCatching { Os.lstat(temp.path) }.getOrNull()
+                ?.takeIf { (it.st_mode and OsConstants.S_IFMT) == OsConstants.S_IFREG }
+                ?.let { TempFileKey(it.st_dev, it.st_ino) }
+        } else {
+            runCatching {
+                Files.readAttributes(temp.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
+            }.getOrNull()
+        }
+
+    /**
+     * 仅在临时文件仍是本次创建的对象时按路径删除；身份不一致或无法确认时保留。
+     * shortcut: 身份核对与删除之间仍有极小窗口，彻底消除需目录句柄相对删除（unlinkat）等平台能力
+     */
+    fun deleteTempIfOwned(temp: File, expectedKey: Any?): Boolean {
+        if (expectedKey == null) return false
+        if (tempKeyOf(temp) != expectedKey) return false
+        return temp.delete()
     }
 
     fun commitTemp(temp: File, target: File, overwrite: Boolean = true, expectedKey: Any? = null) {
@@ -162,11 +266,8 @@ object LocalFileTree {
         if (Files.isSymbolicLink(temp.toPath()) || !Files.isRegularFile(temp.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             throw TempReplacedException("临时文件已被替换，已取消提交")
         }
-        if (expectedKey != null) {
-            val currentKey = runCatching {
-                Files.readAttributes(temp.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
-            }.getOrNull()
-            if (currentKey != expectedKey) throw TempReplacedException("临时文件已被替换，已取消提交")
+        if (expectedKey != null && tempKeyOf(temp) != expectedKey) {
+            throw TempReplacedException("临时文件已被替换，已取消提交")
         }
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：${target.name}")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")

@@ -217,7 +217,7 @@ class SftpRemote(
             try {
                 ch.rename(quoteRemotePath(temp), quoteRemotePath(target))
             } catch (e: Exception) {
-                if (isServerRejection(e)) removePendingCommit(commitId)
+                if (isServerRejection(e)) removePendingCommit(commitId) else LocalStore.clearPendingCommitActive(commitId)
                 throw replaceFailure(e)
             }
             // 已知成功：在同一不可取消段内确认记录，避免调用方恢复时被取消而留下误报
@@ -326,7 +326,7 @@ class SftpRemote(
                 }
             } catch (e: Exception) {
                 val rejected = isServerRejection(e)
-                if (rejected) removePendingCommit(commitId)
+                if (rejected) removePendingCommit(commitId) else LocalStore.clearPendingCommitActive(commitId)
                 if (!overwrite && rejected) {
                     val targetExists = runCatching { lstatOrNull(ch, target) }.getOrNull() != null
                     if (targetExists) throw IOException("目标在传输期间被创建，已取消覆盖：$name", e)
@@ -464,6 +464,7 @@ class SftpRemote(
             runCatching { store.removePendingCommit(identity, id) }
             throw IOException("无法记录待确认提交，已取消操作")
         }
+        LocalStore.markPendingCommitActive(id)
         return id
     }
 

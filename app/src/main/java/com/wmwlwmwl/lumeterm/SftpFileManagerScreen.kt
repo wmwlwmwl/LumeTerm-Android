@@ -449,8 +449,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         val target = File(dir, safeName)
         var temp: File? = null
         var tempKey: Any? = null
+        var tempOutput: TempOutput? = null
         var committed = false
-        var tempOwned = true
+        var commitId: String? = null
         try {
             withContext(Dispatchers.IO) { LocalFileTree.requireSameDirectory(dir, dirKey) }
             val base = progress.done.get()
@@ -460,6 +461,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     val opened = LocalFileTree.openTempOutput(dir, safeName)
                     temp = opened.file
                     tempKey = opened.fileKey
+                    tempOutput = opened
                     opened.stream
                 },
                 cancelled = { progress.cancelled.get() },
@@ -468,10 +470,11 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             if (progress.cancelled.get()) throw CancellationException("cancelled")
             val tempFile = temp ?: throw IOException("临时文件未创建")
             withContext(Dispatchers.IO) { LocalFileTree.requireSameDirectory(dir, dirKey) }
-            val commitId = withContext(NonCancellable) { r.markPendingCommit(target.absolutePath) }
+            val id = withContext(NonCancellable) { r.markPendingCommit(target.absolutePath) }
+            commitId = id
             if (progress.cancelled.get()) {
                 // 尚未开始提交：清除本次记录，避免误报
-                if (!withContext(NonCancellable) { r.acknowledgeCommit(commitId) }) {
+                if (!withContext(NonCancellable) { r.acknowledgeCommit(id) }) {
                     progress.addWarning(context.getString(R.string.sftp_commit_record_clear_failed))
                 }
                 throw CancellationException("cancelled")
@@ -483,32 +486,27 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     }
                 } catch (e: PartialCommitException) {
                     throw e
-                } catch (e: TempReplacedException) {
-                    // 临时文件已被替换：不能按路径删除，只清理本次记录
-                    tempOwned = false
-                    if (!r.acknowledgeCommit(commitId)) {
-                        progress.addWarning(context.getString(R.string.sftp_commit_record_clear_failed))
-                    }
-                    throw e
                 } catch (e: Exception) {
-                    // 明确未提交（冲突/目标为链接或目录/移动失败）：只清理本次记录
-                    if (!r.acknowledgeCommit(commitId)) {
+                    // 明确未提交（冲突/目标为链接或目录/临时文件被替换/移动失败）：只清理本次记录
+                    if (!r.acknowledgeCommit(id)) {
                         progress.addWarning(context.getString(R.string.sftp_commit_record_clear_failed))
                     }
                     throw e
                 }
                 committed = true
                 progress.completed.incrementAndGet()
-                if (!r.acknowledgeCommit(commitId)) {
+                if (!r.acknowledgeCommit(id)) {
                     progress.addWarning(context.getString(R.string.sftp_commit_record_clear_failed))
                 }
             }
         } finally {
             val created = temp
-            if (!committed && tempOwned && created != null) {
-                // 取消或失败都删掉临时文件，避免留下半截文件
-                withContext(NonCancellable + Dispatchers.IO) { created.delete() }
+            if (!committed && created != null) {
+                // 取消或失败时仅在临时文件仍属于本次创建时删除，避免误删被替换后的文件
+                withContext(NonCancellable + Dispatchers.IO) { LocalFileTree.deleteTempIfOwned(created, tempKey) }
             }
+            withContext(NonCancellable + Dispatchers.IO) { tempOutput?.close() }
+            commitId?.let { LocalStore.clearPendingCommitActive(it) }
         }
     }
 
@@ -1290,9 +1288,16 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     )
                     LuminPrimaryButton(
                         onClick = {
-                            val cleared = targets.map { store.removePendingCommit(it.identity, it.commit.id) }.all { it }
+                            val activeIds = targets.map { it.commit.id }.filter { LocalStore.isPendingCommitActive(it) }.toSet()
+                            val cleared = targets
+                                .filterNot { it.commit.id in activeIds }
+                                .map { store.removePendingCommit(it.identity, it.commit.id) }
+                                .all { it }
                             if (cleared) {
                                 pendingCommitNotice = null
+                                if (activeIds.isNotEmpty()) {
+                                    message = context.getString(R.string.sftp_pending_commit_in_progress)
+                                }
                             } else {
                                 message = context.getString(R.string.sftp_pending_commit_clear_failed)
                             }

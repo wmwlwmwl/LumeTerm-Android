@@ -475,6 +475,7 @@ Local data is unaffected.</string>
     <string name="sftp_pending_commit_remote">SFTP host</string>
     <string name="sftp_pending_commit_clear_failed">Failed to clear pending records; please retry</string>
     <string name="sftp_commit_record_clear_failed">Failed to clear the pending record; confirm it again if prompted next launch</string>
+    <string name="sftp_pending_commit_in_progress">A commit is still in progress; its record will be cleared or kept for verification when it finishes</string>
     <string name="sftp_transfer_cancelled">Transfer cancelled</string>
     <string name="sftp_transfer_cancelled_partial">Transfer cancelled; %1$d files completed</string>
     <string name="sftp_transfer_failed">Transfer failed: %1$s</string>

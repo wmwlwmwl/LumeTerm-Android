@@ -98,21 +98,26 @@ class LocalFileTreeTest {
         }
     }
 
+    private fun hasFileKey(dir: File): Boolean {
+        val probe = Files.createTempFile(dir.toPath(), "probe", ".tmp")
+        val key = runCatching {
+            Files.readAttributes(probe, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
+        }.getOrNull()
+        probe.toFile().delete()
+        return key != null
+    }
+
     @Test
     fun opensTempOutputExclusivelyAndCommits() {
         val root = Files.createTempDirectory("lumeterm-local-temp").toFile()
         try {
-            val probe = Files.createTempFile(root.toPath(), "probe", ".tmp")
-            val hasFileKey = runCatching {
-                Files.readAttributes(probe, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
-            }.getOrNull() != null
-            probe.toFile().delete()
-            assumeTrue("当前文件系统不提供 fileKey", hasFileKey)
+            assumeTrue("当前文件系统不提供 fileKey", hasFileKey(root))
             val opened = LocalFileTree.openTempOutput(root, "a.txt")
             opened.stream.use { it.write("data".toByteArray()) }
             LocalFileTree.commitTemp(opened.file, File(root, "a.txt"), overwrite = false, expectedKey = opened.fileKey)
             assertEquals("data", File(root, "a.txt").readText())
             assertFalse(opened.file.exists())
+            opened.close()
         } finally {
             root.deleteRecursively()
         }
@@ -122,7 +127,8 @@ class LocalFileTreeTest {
     fun rejectsReplacedTempFileWithoutDeletingIt() {
         val root = Files.createTempDirectory("lumeterm-local-replaced").toFile()
         try {
-            val opened = runCatching { LocalFileTree.openTempOutput(root, "a.txt") }.getOrNull() ?: return
+            assumeTrue("当前文件系统不提供 fileKey", hasFileKey(root))
+            val opened = LocalFileTree.openTempOutput(root, "a.txt")
             opened.stream.close()
             val replacement = File(root, "replacement.tmp").apply { writeText("replacement") }
             Files.move(replacement.toPath(), opened.file.toPath(), StandardCopyOption.REPLACE_EXISTING)
@@ -131,6 +137,30 @@ class LocalFileTreeTest {
             }
             assertEquals("replacement", opened.file.readText())
             assertFalse(File(root, "a.txt").exists())
+            opened.close()
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deletesTempOnlyWhenStillOwned() {
+        val root = Files.createTempDirectory("lumeterm-local-owned").toFile()
+        try {
+            assumeTrue("当前文件系统不提供 fileKey", hasFileKey(root))
+            val opened = LocalFileTree.openTempOutput(root, "a.txt")
+            opened.stream.close()
+            assertTrue(LocalFileTree.deleteTempIfOwned(opened.file, opened.fileKey))
+            assertFalse(opened.file.exists())
+            opened.close()
+
+            val second = LocalFileTree.openTempOutput(root, "b.txt")
+            second.stream.close()
+            val replacement = File(root, "replacement.tmp").apply { writeText("replacement") }
+            Files.move(replacement.toPath(), second.file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            assertFalse(LocalFileTree.deleteTempIfOwned(second.file, second.fileKey))
+            assertEquals("replacement", second.file.readText())
+            second.close()
         } finally {
             root.deleteRecursively()
         }

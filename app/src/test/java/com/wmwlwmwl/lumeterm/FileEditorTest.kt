@@ -3,6 +3,8 @@ package com.wmwlwmwl.lumeterm
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -99,10 +101,20 @@ class FileEditorTest {
         }
     }
 
+    private fun assumeFileKey(dir: File) {
+        val probe = Files.createTempFile(dir.toPath(), "probe", ".tmp")
+        val key = runCatching {
+            Files.readAttributes(probe, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
+        }.getOrNull()
+        probe.toFile().delete()
+        assumeTrue("当前文件系统不提供 fileKey", key != null)
+    }
+
     @Test
     fun writesLocalFileAtomically() {
         val dir = Files.createTempDirectory("lumeterm-editor").toFile()
         try {
+            assumeFileKey(dir)
             val file = File(dir, "a.txt")
             file.writeText("old")
             writeLocalTextFile(file, "new".toByteArray())
@@ -123,6 +135,7 @@ class FileEditorTest {
             val link = File(dir, "link.txt")
             val created = runCatching { Files.createSymbolicLink(link.toPath(), target.toPath()) }.isSuccess
             assumeTrue("当前环境不支持创建符号链接", created)
+            assumeFileKey(dir)
             writeLocalTextFile(link, "new".toByteArray())
             assertEquals("new", target.readText())
             assertTrue(Files.isSymbolicLink(link.toPath()))

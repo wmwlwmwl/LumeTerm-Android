@@ -87,6 +87,14 @@ class SftpFileManagerLogicTest {
     }
 
     @Test
+    fun tracksActivePendingCommits() {
+        LocalStore.markPendingCommitActive("commit-1")
+        assertTrue(LocalStore.isPendingCommitActive("commit-1"))
+        LocalStore.clearPendingCommitActive("commit-1")
+        assertTrue(!LocalStore.isPendingCommitActive("commit-1"))
+    }
+
+    @Test
     fun jschSupportsHardlinkCommit() {
         val method = com.jcraft.jsch.ChannelSftp::class.java.getMethod(
             "hardlink",

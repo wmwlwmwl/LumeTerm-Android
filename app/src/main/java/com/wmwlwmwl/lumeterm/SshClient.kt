@@ -153,7 +153,7 @@ internal suspend fun connectSshSession(
     val t0 = System.currentTimeMillis()
     fun elapsed() = System.currentTimeMillis() - t0
     fun text(id: Int, vararg args: Any): String = resolveText(id, args)
-    AppLog.i("SSH", "connect begin ${conn.username}@${conn.host}:${conn.port} auth=${conn.authMethod} proxy=${conn.proxyMode}")
+    AppLog.i("SSH", "connect begin auth=${conn.authMethod} proxy=${conn.proxyMode}")
     onStatus(text(R.string.ssh_preparing_connection, conn.host, conn.port))
     if (conn.authMethod == "privateKey" && conn.privateKey.isBlank()) {
         AppLog.e("SSH", "missing private key")
@@ -193,7 +193,7 @@ internal suspend fun connectSshSession(
     val tSock = System.currentTimeMillis()
     runCatching { nextSession.connect(15000) }
         .getOrElse {
-            AppLog.e("SSH", "session.connect failed after ${elapsed()}ms", it)
+            AppLog.e("SSH", "session.connect failed after ${elapsed()}ms type=${it.javaClass.simpleName}")
             if (hostKeyRejected.get() || it is CancellationException || it.cause is HostKeyRejectedException || it.message.orEmpty().contains("主机密钥未接受")) {
                 throw HostKeyRejectedException()
             }

@@ -9,10 +9,6 @@ import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.nio.file.LinkOption
-import java.nio.file.StandardCopyOption
-import java.nio.file.StandardOpenOption
-import java.nio.file.attribute.BasicFileAttributes
 
 const val MAX_EDIT_BYTES = 2 * 1024 * 1024
 
@@ -211,35 +207,14 @@ fun writeLocalTextFile(file: File, bytes: ByteArray) {
         file
     }
     val parent = target.parentFile ?: throw IOException("无法写入该目录")
-    val temp = File(parent, ".lumeterm-${System.nanoTime()}-${java.util.UUID.randomUUID().toString().replace("-", "")}.tmp")
-    var tempOwned = true
+    val opened = LocalFileTree.openTempOutput(parent, target.name)
+    var committed = false
     try {
-        // 以 O_EXCL + NOFOLLOW 创建并打开，流绑定本次创建的 inode，不按路径重新打开
-        val out = Files.newOutputStream(
-            temp.toPath(),
-            StandardOpenOption.CREATE_NEW,
-            StandardOpenOption.WRITE,
-            LinkOption.NOFOLLOW_LINKS,
-        )
-        // shortcut: Java NIO 无法从打开的流读取文件身份，fileKey 在打开后立即按路径读取；打开与读取之间的极小窗口需 renameat2 等能力才能消除
-        val key = runCatching {
-            Files.readAttributes(temp.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
-        }.getOrNull()
-        out.use { it.write(bytes) }
-        val currentKey = runCatching {
-            Files.readAttributes(temp.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
-        }.getOrNull()
-        if (key != null && currentKey != key) {
-            tempOwned = false
-            throw TempReplacedException("临时文件已被替换，已取消保存")
-        }
-        try {
-            Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        } catch (e: IOException) {
-            throw IOException("无法替换文件，已保留原文件", e)
-        }
-    } catch (e: Exception) {
-        if (tempOwned) temp.delete()
-        throw e
+        opened.stream.use { it.write(bytes) }
+        LocalFileTree.commitTemp(opened.file, target, overwrite = true, expectedKey = opened.fileKey)
+        committed = true
+    } finally {
+        if (!committed) LocalFileTree.deleteTempIfOwned(opened.file, opened.fileKey)
+        opened.close()
     }
 }

@@ -476,6 +476,7 @@
     <string name="sftp_pending_commit_remote">SFTP 主机</string>
     <string name="sftp_pending_commit_clear_failed">清除待确认记录失败，请重试</string>
     <string name="sftp_commit_record_clear_failed">待确认记录清理失败，下次启动若再次提示请确认</string>
+    <string name="sftp_pending_commit_in_progress">有提交仍在进行，相关记录将在完成后自动清理或保留核对</string>
     <string name="sftp_transfer_cancelled">传输已取消</string>
     <string name="sftp_transfer_cancelled_partial">传输已取消，已完成 %1$d 个文件</string>
     <string name="sftp_transfer_failed">传输失败：%1$s</string>

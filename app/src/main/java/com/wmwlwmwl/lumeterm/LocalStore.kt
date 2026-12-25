@@ -68,6 +68,18 @@ class LocalStore(context: Context) {
         private val syncDataVersion = java.util.concurrent.atomic.AtomicLong(0)
         // 代次核对与提交同一临界区：同步回写旧快照时不能插进用户刚完成的保存
         private val dataLock = Any()
+        // 进程内仍在提交的待确认记录：页面重建后新页面不能提前清除旧页面尚未结束的提交记录
+        private val activePendingCommits = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+        fun markPendingCommitActive(id: String) {
+            activePendingCommits.add(id)
+        }
+
+        fun clearPendingCommitActive(id: String) {
+            activePendingCommits.remove(id)
+        }
+
+        fun isPendingCommitActive(id: String): Boolean = activePendingCommits.contains(id)
     }
 
     private val prefs = context.getSharedPreferences("lumin_lite", Context.MODE_PRIVATE)
@@ -323,6 +335,7 @@ class LocalStore(context: Context) {
     }
 
     fun removePendingCommit(identity: String, id: String): Boolean = synchronized(dataLock) {
+        clearPendingCommitActive(id)
         runCatching {
             val key = "pending_commits_${identity.trim()}"
             val list = loadPendingCommits(identity).filter { it.id != id }
