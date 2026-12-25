@@ -80,9 +80,10 @@ class SftpFileManagerLogicTest {
     }
 
     @Test
-    fun keysPendingCommitsByHostPortAndUser() {
+    fun keysPendingCommitsByHostPortUserAndHostKey() {
         val conn = Connection(id = "editable-id", name = "n", host = "example.com", port = 2222, username = "alice")
-        assertEquals("example.com:2222:alice", pendingCommitIdentity(conn))
+        assertEquals("example.com:2222:alice", pendingCommitIdentity(conn, null))
+        assertEquals("example.com:2222:alice|abc123", pendingCommitIdentity(conn, "abc123"))
     }
 
     @Test

@@ -49,7 +49,9 @@ class SftpRemote(
     private val mutex = Mutex()
     private val lifecycleLock = Any()
     private val closed = AtomicBoolean(false)
-    private val pendingIdentity = pendingCommitIdentity(conn)
+    @Volatile private var remotePendingIdentity = pendingCommitIdentity(conn, null)
+
+    fun pendingIdentity(): String = remotePendingIdentity
 
     private fun text(id: Int, vararg args: Any): String = resolveText(id, args)
 
@@ -73,6 +75,7 @@ class SftpRemote(
             runCatching { s.disconnect() }
             throw IllegalStateException(text(R.string.sftp_not_connected))
         }
+        remotePendingIdentity = pendingCommitIdentity(conn, hostKeyId(s))
         val ch = try {
             val opened = s.openChannel("sftp") as ChannelSftp
             opened.connect(15000)
@@ -217,6 +220,8 @@ class SftpRemote(
                 if (isServerRejection(e)) removePendingCommit(commitId)
                 throw replaceFailure(e)
             }
+            // 已知成功：在同一不可取消段内确认记录，避免调用方恢复时被取消而留下误报
+            removePendingCommit(commitId)
             tempPath = null
             runCatching { ch.rmdir(quoteRemotePath(dir)) }
             stagingDir = null
@@ -329,7 +334,8 @@ class SftpRemote(
                 }
                 throw replaceFailure(e)
             }
-            // 成功后保留待确认记录，由页面收到结果后调用 acknowledgeCommit 清除
+            // 已知成功：在同一不可取消段内确认记录，避免调用方恢复时被取消而留下误报
+            removePendingCommit(commitId)
             if (!overwrite) {
                 // 只有删除成功才清除待清理路径；失败时保留提交成功状态并提示遗留的暂存文件
                 if (runCatching { ch.rm(quoteRemotePath(temp)) }.isSuccess) {
@@ -449,25 +455,28 @@ class SftpRemote(
     }
 
     private fun markPendingCommitBlocking(target: String, side: String): String {
+        val identity = if (side == PENDING_SIDE_LOCAL) PENDING_LOCAL_IDENTITY else remotePendingIdentity
         val id = UUID.randomUUID().toString()
-        val saved = runCatching { store.addPendingCommit(pendingIdentity, PendingCommit(id, side, target)) }
+        val saved = runCatching { store.addPendingCommit(identity, PendingCommit(id, side, target)) }
             .getOrDefault(false)
         if (!saved) {
-            runCatching { store.removePendingCommit(pendingIdentity, id) }
+            runCatching { store.removePendingCommit(identity, id) }
             throw IOException("无法记录待确认提交，已取消操作")
         }
         return id
     }
 
     private fun removePendingCommit(commitId: String) {
-        runCatching { store.removePendingCommit(pendingIdentity, commitId) }
+        runCatching { store.removePendingCommit(PENDING_LOCAL_IDENTITY, commitId) }
+        runCatching { store.removePendingCommit(remotePendingIdentity, commitId) }
     }
 
-    /** 提交前把暂存文件的所有者、所属组与权限恢复为目标文件的值；任一步失败都中止提交 */
+    /** 提交前把暂存文件的所有者、所属组与权限恢复为目标文件的值；仅修改不一致的字段，任一步失败都中止提交 */
     private fun applyOwnerAndPerms(ch: ChannelSftp, temp: String, attrs: SftpATTRS, message: String) {
         try {
-            ch.chown(attrs.getUId(), quoteRemotePath(temp))
-            ch.chgrp(attrs.getGId(), quoteRemotePath(temp))
+            val current = lstatOrNull(ch, temp) ?: throw IOException("暂存文件不存在")
+            if (current.getUId() != attrs.getUId()) ch.chown(attrs.getUId(), quoteRemotePath(temp))
+            if (current.getGId() != attrs.getGId()) ch.chgrp(attrs.getGId(), quoteRemotePath(temp))
             ch.chmod(attrs.permissions, quoteRemotePath(temp))
         } catch (e: Exception) {
             throw IOException(message, e)
@@ -523,8 +532,17 @@ class SftpRemote(
     }
 }
 
-/** 待确认提交按原 SSH 主机、端口与账号归属，不随可编辑的连接配置 ID 变化 */
-internal fun pendingCommitIdentity(conn: Connection): String = "${conn.host}:${conn.port}:${conn.username}"
+/** 待确认提交按原 SSH 主机、端口、账号与主机密钥归属，不随可编辑的连接配置 ID 或服务端换机变化 */
+internal fun pendingCommitIdentity(conn: Connection, hostKeyId: String?): String {
+    val base = "${conn.host}:${conn.port}:${conn.username}"
+    return if (hostKeyId.isNullOrBlank()) base else "$base|$hostKeyId"
+}
+
+private fun hostKeyId(session: Session): String? = runCatching {
+    val key = session.hostKey?.key ?: return@runCatching null
+    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+    digest.joinToString("") { String.format(Locale.US, "%02x", it) }
+}.getOrNull()
 
 internal fun joinRemotePath(dir: String, name: String): String {
     if (dir.isEmpty() || dir == "/") return "/$name"

@@ -99,11 +99,11 @@ class LocalFileTreeTest {
     fun opensTempOutputExclusivelyAndCommits() {
         val root = Files.createTempDirectory("lumeterm-local-temp").toFile()
         try {
-            val (temp, out) = LocalFileTree.openTempOutput(root, "a.txt")
-            out.use { it.write("data".toByteArray()) }
-            LocalFileTree.commitTemp(temp, File(root, "a.txt"), overwrite = false)
+            val opened = LocalFileTree.openTempOutput(root, "a.txt")
+            opened.stream.use { it.write("data".toByteArray()) }
+            LocalFileTree.commitTemp(opened.file, File(root, "a.txt"), overwrite = false, expectedKey = opened.fileKey)
             assertEquals("data", File(root, "a.txt").readText())
-            assertFalse(temp.exists())
+            assertFalse(opened.file.exists())
         } finally {
             root.deleteRecursively()
         }

@@ -54,6 +54,7 @@ data class SftpConfig(
 
 const val PENDING_SIDE_REMOTE = "remote"
 const val PENDING_SIDE_LOCAL = "local"
+const val PENDING_LOCAL_IDENTITY = "local"
 
 data class PendingCommit(
     val id: String,
@@ -313,22 +314,27 @@ class LocalStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun addPendingCommit(identity: String, commit: PendingCommit): Boolean = runCatching {
-        val key = "pending_commits_${identity.trim()}"
-        val list = loadPendingCommits(identity) + commit
-        prefs.edit().putString(key, pendingCommitsJson(list)).commit()
-    }.getOrDefault(false)
+    fun addPendingCommit(identity: String, commit: PendingCommit): Boolean = synchronized(dataLock) {
+        runCatching {
+            val key = "pending_commits_${identity.trim()}"
+            val list = loadPendingCommits(identity) + commit
+            prefs.edit().putString(key, pendingCommitsJson(list)).commit()
+        }.getOrDefault(false)
+    }
 
-    fun removePendingCommit(identity: String, id: String): Boolean = runCatching {
-        val key = "pending_commits_${identity.trim()}"
-        val list = loadPendingCommits(identity).filter { it.id != id }
-        val editor = prefs.edit()
-        if (list.isEmpty()) editor.remove(key) else editor.putString(key, pendingCommitsJson(list))
-        editor.commit()
-    }.getOrDefault(false)
+    fun removePendingCommit(identity: String, id: String): Boolean = synchronized(dataLock) {
+        runCatching {
+            val key = "pending_commits_${identity.trim()}"
+            val list = loadPendingCommits(identity).filter { it.id != id }
+            val editor = prefs.edit()
+            if (list.isEmpty()) editor.remove(key) else editor.putString(key, pendingCommitsJson(list))
+            editor.commit()
+        }.getOrDefault(false)
+    }
 
-    fun clearPendingCommits(identity: String): Boolean =
+    fun clearPendingCommits(identity: String): Boolean = synchronized(dataLock) {
         prefs.edit().remove("pending_commits_${identity.trim()}").commit()
+    }
 
     private fun pendingCommitsJson(list: List<PendingCommit>): String {
         val arr = org.json.JSONArray()

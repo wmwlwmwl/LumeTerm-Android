@@ -15,6 +15,8 @@ import java.util.UUID
 /** 目标可能已创建但内容未确认完整，需要保留待确认记录供用户核对 */
 class PartialCommitException(message: String, cause: Throwable) : IOException(message, cause)
 
+class TempOutput(val file: File, val stream: OutputStream, val fileKey: Any?)
+
 data class LocalEntry(
     val path: String,
     val name: String,
@@ -124,8 +126,11 @@ object LocalFileTree {
         return File.createTempFile(".$name.", ".lumeterm.tmp", dir)
     }
 
-    /** 以 O_EXCL + NOFOLLOW 创建并打开临时文件，返回的流绑定本次创建的 inode，不按路径重新打开 */
-    fun openTempOutput(dir: File, name: String): Pair<File, OutputStream> {
+    /**
+     * 以 O_EXCL + NOFOLLOW 创建并打开临时文件，返回的流绑定本次创建的 inode，不按路径重新打开。
+     * shortcut: Java NIO 无法从打开的流读取文件身份，fileKey 在打开后立即按路径读取；打开与读取之间的极小窗口需 renameat2 等能力才能消除
+     */
+    fun openTempOutput(dir: File, name: String): TempOutput {
         val target = File(dir, requireSafeChildName(name))
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：$name")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：$name")
@@ -136,15 +141,24 @@ object LocalFileTree {
             StandardOpenOption.WRITE,
             LinkOption.NOFOLLOW_LINKS,
         )
-        return temp to out
+        val key = runCatching {
+            Files.readAttributes(temp.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
+        }.getOrNull()
+        return TempOutput(temp, out, key)
     }
 
-    fun commitTemp(temp: File, target: File, overwrite: Boolean = true) {
+    fun commitTemp(temp: File, target: File, overwrite: Boolean = true, expectedKey: Any? = null) {
         val parent = target.parentFile ?: throw IOException("无法写入该目录")
         requireSafeChildName(target.name)
         if (temp.parentFile?.canonicalFile != parent.canonicalFile) throw IOException("临时文件位置不正确")
         if (Files.isSymbolicLink(temp.toPath()) || !Files.isRegularFile(temp.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             throw IOException("临时文件已被替换，已取消提交")
+        }
+        if (expectedKey != null) {
+            val currentKey = runCatching {
+                Files.readAttributes(temp.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
+            }.getOrNull()
+            if (currentKey != expectedKey) throw IOException("临时文件已被替换，已取消提交")
         }
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：${target.name}")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")

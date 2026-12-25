@@ -260,6 +260,11 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         if (hasLocalPermission) initLocalRoot()
     }
 
+    // 本机下载的核对提示不依赖 SSH 登录，进入页面即显示
+    LaunchedEffect(conn.id) {
+        pendingCommitNotice = store.loadPendingCommits(PENDING_LOCAL_IDENTITY).ifEmpty { null }
+    }
+
     LaunchedEffect(remote, retryNonce) {
         val r = remote ?: return@LaunchedEffect
         connecting = true
@@ -268,7 +273,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         try {
             val home = r.connect()
             connected = true
-            pendingCommitNotice = store.loadPendingCommits(pendingCommitIdentity(conn)).ifEmpty { null }
+            pendingCommitNotice = (
+                store.loadPendingCommits(PENDING_LOCAL_IDENTITY) +
+                    store.loadPendingCommits(r.pendingIdentity())
+                ).ifEmpty { null }
             loadRemote(home)
         } catch (e: HostKeyRejectedException) {
             leave()
@@ -433,6 +441,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         val safeName = requireSafeChildName(name)
         val target = File(dir, safeName)
         var temp: File? = null
+        var tempKey: Any? = null
         var committed = false
         try {
             withContext(Dispatchers.IO) { LocalFileTree.requireSameDirectory(dir, dirKey) }
@@ -441,8 +450,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 remotePath = remoteFull,
                 openOutput = {
                     val opened = LocalFileTree.openTempOutput(dir, safeName)
-                    temp = opened.first
-                    opened.second
+                    temp = opened.file
+                    tempKey = opened.fileKey
+                    opened.stream
                 },
                 cancelled = { progress.cancelled.get() },
                 onProgress = { progress.done.set(base + it) },
@@ -450,21 +460,28 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             if (progress.cancelled.get()) throw CancellationException("cancelled")
             val tempFile = temp ?: throw IOException("临时文件未创建")
             withContext(Dispatchers.IO) { LocalFileTree.requireSameDirectory(dir, dirKey) }
-            val commitId = r.markPendingCommit(target.absolutePath)
-            try {
-                withContext(Dispatchers.IO) { LocalFileTree.commitTemp(tempFile, target, overwrite) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: PartialCommitException) {
-                throw e
-            } catch (e: Exception) {
-                // 明确未提交（冲突/目标为链接或目录/移动失败）：只清理本次记录
+            val commitId = withContext(NonCancellable) { r.markPendingCommit(target.absolutePath) }
+            if (progress.cancelled.get()) {
+                // 尚未开始提交：清除本次记录，避免误报
                 withContext(NonCancellable) { r.acknowledgeCommit(commitId) }
-                throw e
+                throw CancellationException("cancelled")
             }
-            committed = true
-            progress.completed.incrementAndGet()
-            r.acknowledgeCommit(commitId)
+            withContext(NonCancellable) {
+                try {
+                    withContext(Dispatchers.IO) {
+                        LocalFileTree.commitTemp(tempFile, target, overwrite, expectedKey = tempKey)
+                    }
+                } catch (e: PartialCommitException) {
+                    throw e
+                } catch (e: Exception) {
+                    // 明确未提交（冲突/目标为链接或目录/临时文件被替换/移动失败）：只清理本次记录
+                    r.acknowledgeCommit(commitId)
+                    throw e
+                }
+                committed = true
+                progress.completed.incrementAndGet()
+                r.acknowledgeCommit(commitId)
+            }
         } finally {
             val created = temp
             if (!committed && created != null) {
@@ -1250,7 +1267,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     )
                     LuminPrimaryButton(
                         onClick = {
-                            if (store.clearPendingCommits(pendingCommitIdentity(conn))) {
+                            val clearedLocal = store.clearPendingCommits(PENDING_LOCAL_IDENTITY)
+                            val clearedRemote = remote?.pendingIdentity()?.let { store.clearPendingCommits(it) } ?: true
+                            if (clearedLocal && clearedRemote) {
                                 pendingCommitNotice = null
                             } else {
                                 message = context.getString(R.string.sftp_pending_commit_clear_failed)
