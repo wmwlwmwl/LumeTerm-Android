@@ -326,6 +326,7 @@ object LocalFileTree {
         }
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：${target.name}")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")
+        // shortcut: expectedTarget 复核与 Files.move 不是原子的比较后替换，两步之间目标仍可能被并发修改；需 renameat2 等条件替换能力才能消除
         if (overwrite && expectedTarget != null && targetState(target) != expectedTarget) {
             throw IOException(changedMessage)
         }
@@ -364,8 +365,9 @@ object LocalFileTree {
 
     /**
      * CREATE_NEW（O_EXCL）原子占用目标名后复制内容。
-     * Android 上以仅所有者读写（0600）创建目标，与硬链接提交权限一致，避免其他进程读到空文件或半截内容。
-     * shortcut: 无法证明路径仍指向本次打开的文件，失败时不按路径删除目标，保留并提示核对；升级需 renameat2(RENAME_NOREPLACE) 等原子不替换提交
+     * Android 上以仅所有者读写（0600）创建目标，与硬链接提交权限一致，避免其他进程读到空文件或半截内容；
+     * 复制完成后按钉住 fd 的 fstat 身份复核目标路径仍指向本次创建的文件，被替换时报告失败。
+     * shortcut: 复制期间目标路径仍可能被替换，只能在完成后复核；失败时不按路径删除目标，保留并提示核对；升级需 renameat2(RENAME_NOREPLACE) 等原子不替换提交
      */
     internal fun commitExclusiveCopy(temp: File, target: File, expectedKey: Any? = null) {
         val targetPath = target.toPath()
@@ -381,6 +383,27 @@ object LocalFileTree {
                 deleteTemp(temp, expectedKey)
                 if (e.errno == OsConstants.EEXIST) {
                     throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
+                }
+                throw IOException("无法替换文件，已保留原文件", e)
+            }
+            val pin = try {
+                Os.dup(fd)
+            } catch (e: ErrnoException) {
+                runCatching { Os.close(fd) }
+                deleteTemp(temp, expectedKey)
+                if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                    throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+                }
+                throw IOException("无法替换文件，已保留原文件", e)
+            }
+            val createdStat = try {
+                Os.fstat(pin)
+            } catch (e: ErrnoException) {
+                runCatching { Os.close(fd) }
+                runCatching { Os.close(pin) }
+                deleteTemp(temp, expectedKey)
+                if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                    throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
                 }
                 throw IOException("无法替换文件，已保留原文件", e)
             }
@@ -406,6 +429,7 @@ object LocalFileTree {
                 }
             } catch (e: Exception) {
                 runCatching { Os.close(fd) }
+                runCatching { Os.close(pin) }
                 deleteTemp(temp, expectedKey)
                 if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
                     throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
@@ -415,10 +439,19 @@ object LocalFileTree {
             try {
                 Os.close(fd)
             } catch (e: ErrnoException) {
+                runCatching { Os.close(pin) }
                 deleteTemp(temp, expectedKey)
                 throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
             }
+            val current = runCatching { Os.lstat(target.path) }.getOrNull()
+            val stillOurs = current != null &&
+                (current.st_mode and OsConstants.S_IFMT) == OsConstants.S_IFREG &&
+                current.st_dev == createdStat.st_dev && current.st_ino == createdStat.st_ino
+            runCatching { Os.close(pin) }
             deleteTemp(temp, expectedKey)
+            if (!stillOurs) {
+                throw IOException("目标在写入期间被替换，已取消提交：${target.name}")
+            }
             return
         }
         try {

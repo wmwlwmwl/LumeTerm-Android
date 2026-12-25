@@ -485,6 +485,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             withContext(NonCancellable) {
                 try {
                     withContext(Dispatchers.IO) {
+                        if (overwrite && expectedTarget != null) {
+                            tempOutput?.let { LocalFileTree.applyTempMode(it, expectedTarget.mode) }
+                        }
                         LocalFileTree.commitTemp(
                             tempFile,
                             target,
@@ -644,7 +647,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             }
             existingTargets = existing.map { it.second }.toSet()
             existingStates = existing.mapNotNull { (_, path, stat) ->
-                stat.targetState?.let { path to it }
+                if (stat.isLink || stat.isDir) null else r.targetState(path)?.let { path to it }
             }.toMap()
             if (existing.isNotEmpty()) {
                 pendingOverwrite = OverwritePrompt(

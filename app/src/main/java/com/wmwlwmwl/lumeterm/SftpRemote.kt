@@ -33,21 +33,16 @@ data class RemoteEntry(
     val permissions: Int,
 )
 
-data class RemoteStat(
-    val size: Long,
-    val modifiedAt: Long,
-    val isDir: Boolean = false,
-    val isLink: Boolean = false,
-    val targetState: RemoteTargetState? = null,
-)
+data class RemoteStat(val size: Long, val modifiedAt: Long, val isDir: Boolean = false, val isLink: Boolean = false)
 
-/** 用户确认覆盖或保存时目标的属性快照；提交前复核目标仍是同一文件，避免覆盖预检后被换入的继任文件 */
+/** 用户确认覆盖或保存时目标的属性与内容指纹快照；提交前复核目标仍是同一版本，避免覆盖预检后被换入或改写的继任文件 */
 data class RemoteTargetState(
     val size: Long,
     val modifiedAt: Long,
     val permissions: Int,
     val uid: Int,
     val gid: Int,
+    val contentHash: String? = null,
 ) {
     companion object {
         fun from(attrs: SftpATTRS) = RemoteTargetState(
@@ -59,6 +54,10 @@ data class RemoteTargetState(
         )
     }
 }
+
+internal fun sha256Hex(bytes: ByteArray): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        .joinToString("") { String.format(Locale.US, "%02x", it) }
 
 private const val DEFAULT_FILE_PERMS = 0x180 // 0600，新文件保守权限
 private const val STAGING_DIR_PERMS = 0x1C0 // 0700
@@ -183,28 +182,57 @@ class SftpRemote(
     }
 
     suspend fun lstat(path: String): RemoteStat? = withChannel { ch ->
-        lstatOrNull(ch, path)?.let { attrs ->
-            RemoteStat(
-                attrs.size,
-                attrs.mTime.toLong() * 1000L,
-                attrs.isDir,
-                attrs.isLink,
-                attrs.takeIf { !it.isLink && !it.isDir }?.let { RemoteTargetState.from(it) },
-            )
-        }
+        lstatOrNull(ch, path)?.let { RemoteStat(it.size, it.mTime.toLong() * 1000L, it.isDir, it.isLink) }
     }
 
+    /** 读取普通目标文件的属性与内容指纹；符号链接、目录或不存在返回 null */
     suspend fun targetState(path: String): RemoteTargetState? = withChannel { ch ->
-        lstatOrNull(ch, path)?.takeIf { !it.isLink && !it.isDir }?.let { RemoteTargetState.from(it) }
+        val attrs = lstatOrNull(ch, path)?.takeIf { !it.isLink && !it.isDir } ?: return@withChannel null
+        RemoteTargetState.from(attrs).copy(contentHash = hashChannel(ch, path))
     }
 
-    /** 跟随符号链接读取目标状态，供编辑器保存前复核真实目标 */
+    /** 跟随符号链接读取目标属性（不含内容指纹），供编辑器加载与保存前复核真实目标 */
     suspend fun statState(path: String): RemoteTargetState? = withChannel { ch ->
         try {
             val attrs = ch.stat(quoteRemotePath(path))
             if (attrs.isDir) null else RemoteTargetState.from(attrs)
         } catch (e: SftpException) {
             if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) null else throw e
+        }
+    }
+
+    suspend fun contentHash(path: String): String? = withChannel { ch -> hashChannel(ch, path) }
+
+    private fun hashChannel(ch: ChannelSftp, path: String): String? = try {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        ch.get(quoteRemotePath(path)).use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        digest.digest().joinToString("") { String.format(Locale.US, "%02x", it) }
+    } catch (e: SftpException) {
+        if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) null else throw e
+    }
+
+    private fun verifyTargetState(
+        ch: ChannelSftp,
+        target: String,
+        expected: RemoteTargetState,
+        message: String,
+        checkHash: Boolean = true,
+    ) {
+        val current = lstatOrNull(ch, target)
+        if (current == null || current.isLink || current.isDir ||
+            RemoteTargetState.from(current) != expected.copy(contentHash = null)
+        ) {
+            throw IOException(message)
+        }
+        if (checkHash && expected.contentHash != null && hashChannel(ch, target) != expected.contentHash) {
+            throw IOException(message)
         }
     }
 
@@ -240,10 +268,7 @@ class SftpRemote(
         // 符号链接编辑：写到真实目标，避免 rename 把链接本身替换成普通文件
         val target = runCatching { ch.realpath(path) }.getOrDefault(path)
         if (expectedTarget != null) {
-            val current = lstatOrNull(ch, target)
-            if (current == null || current.isLink || current.isDir || RemoteTargetState.from(current) != expectedTarget) {
-                throw IOException("目标在保存期间发生变化，已取消保存，请重试")
-            }
+            verifyTargetState(ch, target, expectedTarget, "目标在保存期间发生变化，已取消保存，请重试")
         }
         val monitor = progressMonitor({ false }) {}
         var stagingDir: String? = null
@@ -264,18 +289,18 @@ class SftpRemote(
                 chmodOrFail(ch, temp, DEFAULT_FILE_PERMS, "无法保留原文件权限，已取消保存")
             } else {
                 if (latest.isLink || latest.isDir) throw IOException("目标已变为符号链接或文件夹，已取消保存")
-                if (expectedTarget != null && RemoteTargetState.from(latest) != expectedTarget) {
-                    throw IOException("目标在保存期间发生变化，已取消保存，请重试")
+                if (expectedTarget != null) {
+                    verifyTargetState(ch, target, expectedTarget, "目标在保存期间发生变化，已取消保存，请重试")
                 }
                 applyOwnerAndPerms(ch, temp, latest, "无法保留原文件所有者或权限，已取消保存")
             }
-            // shortcut: SFTP 无法原子地按当前所有者与权限替换，提交前复核；复核与 rename 之间被修改仍有极小窗口
+            // shortcut: 目标属性/内容指纹复核与 rename 不是原子的比较后替换，两步之间仍可能被并发修改；SFTP 无 CAS 原语
             val beforeCommit = lstatOrNull(ch, target)
             if (beforeCommit?.isLink == true || beforeCommit?.isDir == true) {
                 throw IOException("目标已变为符号链接或文件夹，已取消保存")
             }
-            if (expectedTarget != null && (beforeCommit == null || RemoteTargetState.from(beforeCommit) != expectedTarget)) {
-                throw IOException("目标在保存期间发生变化，已取消保存，请重试")
+            if (expectedTarget != null) {
+                verifyTargetState(ch, target, expectedTarget, "目标在保存期间发生变化，已取消保存，请重试")
             }
             if (!sameFileState(latest, beforeCommit)) throw IOException("目标在保存期间发生变化，已取消保存，请重试")
             val commitId = markPendingCommitBlocking(target, PENDING_SIDE_REMOTE)
@@ -313,7 +338,39 @@ class SftpRemote(
     suspend fun verifyDirectory(path: String) = withChannel { ch -> requireRemoteDir(ch, path) }
 
     suspend fun rename(oldPath: String, newPath: String) = withChannel { ch ->
-        ch.rename(quoteRemotePath(oldPath), quoteRemotePath(newPath))
+        val oldAttrs = lstatOrNull(ch, oldPath) ?: throw IOException("文件不存在")
+        val newName = newPath.substringAfterLast('/')
+        if (lstatOrNull(ch, newPath) != null) throw IOException("已存在同名文件或文件夹：$newName")
+        if (oldAttrs.isDir) {
+            // 目录无法硬链接：先用 mkdir 原子占位，再 rename 覆盖自己的空目录占位；目标被他人替换时 rename 失败
+            try {
+                ch.mkdir(newPath)
+            } catch (e: SftpException) {
+                if (lstatOrNull(ch, newPath) != null) throw IOException("已存在同名文件或文件夹：$newName", e)
+                throw e
+            }
+            try {
+                ch.rename(quoteRemotePath(oldPath), quoteRemotePath(newPath))
+            } catch (e: Exception) {
+                runCatching { ch.rmdir(quoteRemotePath(newPath)) }
+                throw e
+            }
+        } else {
+            // 文件：hardlink 原子不替换创建新名称，再删除旧名称；目标存在时 link 失败
+            try {
+                ch.hardlink(quoteRemotePath(oldPath), quoteRemotePath(newPath))
+            } catch (e: Exception) {
+                if (lstatOrNull(ch, newPath) != null) throw IOException("已存在同名文件或文件夹：$newName", e)
+                throw IOException("服务器不支持不覆盖重命名，已保留原文件", e)
+            }
+            try {
+                ch.rm(quoteRemotePath(oldPath))
+            } catch (e: Exception) {
+                val rolledBack = runCatching { ch.rm(quoteRemotePath(newPath)) }.isSuccess
+                if (rolledBack) throw IOException("重命名失败，已保留原文件", e)
+                throw IOException("重命名失败，新名称可能已创建，请核对：$newName", e)
+            }
+        }
     }
 
     suspend fun delete(path: String) = withChannel { ch ->
@@ -342,8 +399,8 @@ class SftpRemote(
         if (existing?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：$name")
         if (existing?.isDir == true) throw IOException("已存在同名文件夹：$name")
         if (!overwrite && existing != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
-        if (overwrite && expectedTarget != null && (existing == null || RemoteTargetState.from(existing) != expectedTarget)) {
-            throw IOException("目标在传输期间发生变化，已取消覆盖，请重试")
+        if (overwrite && expectedTarget != null) {
+            verifyTargetState(ch, target, expectedTarget, "目标在传输期间发生变化，已取消覆盖，请重试")
         }
         val monitor = progressMonitor(cancelled, onProgress)
         var stagingDir: String? = null
@@ -365,8 +422,8 @@ class SftpRemote(
             if (latest?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：$name")
             if (latest?.isDir == true) throw IOException("已存在同名文件夹：$name")
             if (!overwrite && latest != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
-            if (overwrite && expectedTarget != null && (latest == null || RemoteTargetState.from(latest) != expectedTarget)) {
-                throw IOException("目标在传输期间发生变化，已取消覆盖，请重试")
+            if (overwrite && expectedTarget != null) {
+                verifyTargetState(ch, target, expectedTarget, "目标在传输期间发生变化，已取消覆盖，请重试", checkHash = false)
             }
             if (latest != null) {
                 applyOwnerAndPerms(ch, temp, latest, "无法保留原文件所有者或权限，已取消上传")
@@ -374,13 +431,13 @@ class SftpRemote(
                 chmodOrFail(ch, temp, DEFAULT_FILE_PERMS, "无法保留原文件权限，已取消上传")
             }
             if (cancelled()) throw CancellationException("cancelled")
-            // shortcut: SFTP 无法原子地按当前所有者与权限替换，提交前复核；复核与提交之间被修改仍有极小窗口
+            // shortcut: 目标属性/内容指纹复核与 rename 不是原子的比较后替换，两步之间仍可能被并发修改；SFTP 无 CAS 原语
             val beforeCommit = lstatOrNull(ch, target)
             if (beforeCommit?.isLink == true) throw IOException("目标是符号链接，已拒绝覆盖：$name")
             if (beforeCommit?.isDir == true) throw IOException("已存在同名文件夹：$name")
             if (!overwrite && beforeCommit != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
-            if (overwrite && expectedTarget != null && (beforeCommit == null || RemoteTargetState.from(beforeCommit) != expectedTarget)) {
-                throw IOException("目标在传输期间发生变化，已取消覆盖，请重试")
+            if (overwrite && expectedTarget != null) {
+                verifyTargetState(ch, target, expectedTarget, "目标在传输期间发生变化，已取消覆盖，请重试")
             }
             if (!sameFileState(latest, beforeCommit)) {
                 throw IOException("目标在传输期间发生变化，已取消上传，请重试")

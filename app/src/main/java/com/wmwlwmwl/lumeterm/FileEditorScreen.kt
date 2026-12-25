@@ -107,11 +107,8 @@ internal fun FileEditorScreen(
                 val file = File(target.path)
                 val result = withContext(Dispatchers.IO) { readLocalTextFile(file) }
                 bytes = result.first
-                newStamp = result.second
-                val state = withContext(Dispatchers.IO) { LocalFileTree.targetState(file, followLinks = true) }
-                if (state == null || FileStamp(state.size, state.modifiedAt) != result.second) {
-                    throw IOException("文件在读取过程中被修改，请重试")
-                }
+                val state = result.second
+                newStamp = FileStamp(state.size, state.modifiedAt)
                 newLocalState = state
             } else {
                 val r = remote ?: throw IOException("SFTP 未连接")
@@ -121,7 +118,8 @@ internal fun FileEditorScreen(
                     val data = r.readBytes(target.path, MAX_EDIT_BYTES.toLong())
                     val after = r.statState(target.path)
                     if (before != null && before == after) {
-                        loaded = Triple(data, FileStamp(after.size, after.modifiedAt), after)
+                        val state = after.copy(contentHash = sha256Hex(data))
+                        loaded = Triple(data, FileStamp(state.size, state.modifiedAt), state)
                         break
                     }
                 }
@@ -214,7 +212,10 @@ internal fun FileEditorScreen(
                         } else {
                             val currentState = remote?.statState(target.path)
                             val current = currentState?.let { FileStamp(it.size, it.modifiedAt) }
-                            current != stamp || currentState != expectedRemote
+                            val sameState = currentState != null && expectedRemote != null &&
+                                currentState == expectedRemote.copy(contentHash = null) &&
+                                (expectedRemote.contentHash == null || remote?.contentHash(target.path) == expectedRemote.contentHash)
+                            current != stamp || !sameState
                         }
                         if (changed) {
                             conflictDetected = true
@@ -226,9 +227,8 @@ internal fun FileEditorScreen(
                         writeLocalTextFile(file, bytes, expectedState = expectedLocal)
                         // 写入已提交；回读内容与本次写入一致且读取前后文件状态一致才作为已核验基线
                         val verified = runCatching {
-                            val (content, readStamp) = readLocalTextFile(file)
-                            val state = LocalFileTree.targetState(file, followLinks = true)
-                            if (content.contentEquals(bytes) && state != null && FileStamp(state.size, state.modifiedAt) == readStamp) state else null
+                            val (content, state) = readLocalTextFile(file)
+                            if (content.contentEquals(bytes)) state else null
                         }.getOrNull()
                         if (verified != null) {
                             newStamp = FileStamp(verified.size, verified.modifiedAt)
@@ -242,7 +242,11 @@ internal fun FileEditorScreen(
                             val before = r.statState(target.path)
                             val content = r.readBytes(target.path, MAX_EDIT_BYTES.toLong())
                             val after = r.statState(target.path)
-                            if (before != null && before == after && content.contentEquals(bytes)) after else null
+                            if (before != null && before == after && content.contentEquals(bytes)) {
+                                after.copy(contentHash = sha256Hex(content))
+                            } else {
+                                null
+                            }
                         }.getOrNull()
                         if (verified != null) {
                             newStamp = FileStamp(verified.size, verified.modifiedAt)

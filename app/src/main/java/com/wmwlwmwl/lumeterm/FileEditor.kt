@@ -181,18 +181,19 @@ fun encodeText(text: String, charset: Charset, lineEnding: LineEnding, bom: Byte
     return bom + body
 }
 
-fun readLocalTextFile(file: File): Pair<ByteArray, FileStamp> {
+fun readLocalTextFile(file: File): Pair<ByteArray, LocalTargetState> {
     if (!file.exists() || !file.isFile) throw IOException("文件不存在")
-    if (file.length() > MAX_EDIT_BYTES) {
-        throw FileTooLargeException("文件过大（${formatFileSize(file.length())}），暂不支持编辑")
+    val before = LocalFileTree.targetState(file, followLinks = true) ?: throw IOException("文件不存在")
+    if (before.size > MAX_EDIT_BYTES) {
+        throw FileTooLargeException("文件过大（${formatFileSize(before.size)}），暂不支持编辑")
     }
-    val before = FileStamp(file.length(), file.lastModified())
     val bytes = file.readBytes()
     if (bytes.size > MAX_EDIT_BYTES) {
         throw FileTooLargeException("文件过大（${formatFileSize(bytes.size.toLong())}），暂不支持编辑")
     }
-    if (localStamp(file) != before) throw IOException("文件在读取过程中被修改，请重试")
-    return bytes to before
+    val after = LocalFileTree.targetState(file, followLinks = true)
+    if (after == null || after != before) throw IOException("文件在读取过程中被修改，请重试")
+    return bytes to after
 }
 
 fun localStamp(file: File): FileStamp? =
