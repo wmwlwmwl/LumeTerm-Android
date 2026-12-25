@@ -1,5 +1,6 @@
 package com.wmwlwmwl.lumeterm
 
+import android.os.ParcelFileDescriptor
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -48,11 +49,48 @@ data class LocalTargetState(
     val mode: Int?,
 )
 
-private data class TempFileKey(val dev: Long, val ino: Long)
+private data class FileIdentity(val dev: Long, val ino: Long)
 
 private val isAndroidRuntime: Boolean =
     System.getProperty("java.vm.name")?.contains("Dalvik", ignoreCase = true) == true ||
         System.getProperty("java.vendor")?.contains("Android", ignoreCase = true) == true
+
+/** 直接读 fd 的输入流，配合目录 fd 相对打开，避免按路径跟随被替换的祖先目录 */
+private class FdInputStream(private val fd: FileDescriptor) : InputStream() {
+    private var closed = false
+
+    override fun read(): Int {
+        val b = ByteArray(1)
+        val count = read(b, 0, 1)
+        return if (count < 0) -1 else b[0].toInt() and 0xFF
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (closed) throw IOException("流已关闭")
+        if (len == 0) return 0
+        while (true) {
+            try {
+                val count = Os.read(fd, b, off, len)
+                return if (count == 0) -1 else count
+            } catch (e: ErrnoException) {
+                if (e.errno == OsConstants.EINTR) continue
+                throw IOException("读取文件失败", e)
+            } catch (e: InterruptedIOException) {
+                continue
+            }
+        }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        try {
+            Os.close(fd)
+        } catch (e: ErrnoException) {
+            throw IOException("关闭文件失败", e)
+        }
+    }
+}
 
 /** 直接写 fd 的输出流，配合 fstat 取得的文件身份，避免按路径重新打开或读取身份 */
 private class FdOutputStream(private val fd: FileDescriptor) : OutputStream() {
@@ -96,6 +134,7 @@ data class LocalEntry(
     val size: Long,
     val modifiedAt: Long,
     val isLink: Boolean = false,
+    val fileKey: Any? = null,
 )
 
 object LocalFileTree {
@@ -111,6 +150,7 @@ object LocalFileTree {
                     size = if (file.isFile) file.length() else 0L,
                     modifiedAt = file.lastModified(),
                     isLink = Files.isSymbolicLink(file.toPath()),
+                    fileKey = fileIdentity(file),
                 )
             },
         )
@@ -169,12 +209,37 @@ object LocalFileTree {
     }
 
     internal fun directoryKey(dir: File): Any? {
+        if (isAndroidRuntime) {
+            val stat = try {
+                Os.lstat(dir.path)
+            } catch (e: ErrnoException) {
+                throw IOException("目录在操作过程中发生变化，已中止：${dir.name}", e)
+            }
+            if ((stat.st_mode and OsConstants.S_IFMT) != OsConstants.S_IFDIR) {
+                throw IOException("目录在操作过程中发生变化，已中止：${dir.name}")
+            }
+            return FileIdentity(stat.st_dev, stat.st_ino)
+        }
         val attrs = readDirAttributes(dir)
         if (attrs.isSymbolicLink || !attrs.isDirectory) throw IOException("目录在操作过程中发生变化，已中止：${dir.name}")
         return attrs.fileKey()
     }
 
     internal fun requireSameDirectory(dir: File, expectedKey: Any?) {
+        if (isAndroidRuntime) {
+            val stat = try {
+                Os.lstat(dir.path)
+            } catch (e: ErrnoException) {
+                throw IOException("目录在操作过程中发生变化，已中止：${dir.name}", e)
+            }
+            if ((stat.st_mode and OsConstants.S_IFMT) != OsConstants.S_IFDIR) {
+                throw IOException("目录在操作过程中发生变化，已中止：${dir.name}")
+            }
+            if (expectedKey != null && expectedKey != FileIdentity(stat.st_dev, stat.st_ino)) {
+                throw IOException("目录在操作过程中发生变化，已中止：${dir.name}")
+            }
+            return
+        }
         val attrs = readDirAttributes(dir)
         if (attrs.isSymbolicLink || !attrs.isDirectory) throw IOException("目录在操作过程中发生变化，已中止：${dir.name}")
         if (expectedKey != null && attrs.fileKey() != expectedKey) {
@@ -186,6 +251,55 @@ object LocalFileTree {
         Files.readAttributes(dir.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
     } catch (e: IOException) {
         throw IOException("目录在操作过程中发生变化，已中止：${dir.name}", e)
+    }
+
+    private fun fileIdentity(file: File): Any? =
+        if (isAndroidRuntime) {
+            runCatching { Os.lstat(file.path) }.getOrNull()?.let { FileIdentity(it.st_dev, it.st_ino) }
+        } else {
+            runCatching {
+                Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
+            }.getOrNull()
+        }
+
+    /**
+     * 打开目录句柄。Android 上用 O_NOFOLLOW 打开目录 fd 并核对 dev/ino，子项通过 /proc/self/fd/<fd>/<name>
+     * 相对打开并再次核对身份，祖先目录被替换为符号链接也不会读取未选择目录的内容。
+     * shortcut: android.system.Os 未暴露 openat，只能经 /proc/self/fd 路径相对打开；JVM 单测环境退回按路径复核
+     */
+    fun openDir(dir: File, expectedKey: Any? = null): LocalDirHandle {
+        if (isAndroidRuntime) {
+            if (expectedKey == null) throw IOException("无法确认目录身份，已中止：${dir.name}")
+            val fd = try {
+                Os.open(dir.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC, 0)
+            } catch (e: ErrnoException) {
+                throw IOException("无法打开目录：${dir.name}", e)
+            }
+            val stat = try {
+                Os.fstat(fd)
+            } catch (e: ErrnoException) {
+                runCatching { Os.close(fd) }
+                throw IOException("无法打开目录：${dir.name}", e)
+            }
+            if ((stat.st_mode and OsConstants.S_IFMT) != OsConstants.S_IFDIR) {
+                runCatching { Os.close(fd) }
+                throw IOException("目录在操作过程中发生变化，已中止：${dir.name}")
+            }
+            if (expectedKey != FileIdentity(stat.st_dev, stat.st_ino)) {
+                runCatching { Os.close(fd) }
+                throw IOException("目录在操作过程中发生变化，已中止：${dir.name}")
+            }
+            val pfd = try {
+                ParcelFileDescriptor.dup(fd)
+            } catch (e: IOException) {
+                runCatching { Os.close(fd) }
+                throw IOException("无法打开目录：${dir.name}", e)
+            }
+            runCatching { Os.close(fd) }
+            return LocalDirHandle(dir, pfd, expectedKey)
+        }
+        requireSameDirectory(dir, expectedKey)
+        return LocalDirHandle(dir, null, expectedKey)
     }
 
     fun openInput(file: File): InputStream =
@@ -232,7 +346,7 @@ object LocalFileTree {
                 runCatching { Os.close(pin) }
                 throw IOException("无法读取临时文件身份：$name，已保留临时文件请核对：${temp.name}", e)
             }
-            return TempOutput(temp, FdOutputStream(fd), TempFileKey(stat.st_dev, stat.st_ino), pin)
+            return TempOutput(temp, FdOutputStream(fd), FileIdentity(stat.st_dev, stat.st_ino), pin)
         }
         val out = Files.newOutputStream(
             temp.toPath(),
@@ -254,7 +368,7 @@ object LocalFileTree {
         if (isAndroidRuntime) {
             runCatching { Os.lstat(temp.path) }.getOrNull()
                 ?.takeIf { (it.st_mode and OsConstants.S_IFMT) == OsConstants.S_IFREG }
-                ?.let { TempFileKey(it.st_dev, it.st_ino) }
+                ?.let { FileIdentity(it.st_dev, it.st_ino) }
         } else {
             runCatching {
                 Files.readAttributes(temp.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
@@ -292,6 +406,16 @@ object LocalFileTree {
         } else {
             file
         }
+        if (isAndroidRuntime) {
+            val stat = runCatching { Os.lstat(path.path) }.getOrNull() ?: return null
+            if ((stat.st_mode and OsConstants.S_IFMT) != OsConstants.S_IFREG) return null
+            return LocalTargetState(
+                fileKey = FileIdentity(stat.st_dev, stat.st_ino),
+                size = stat.st_size,
+                modifiedAt = stat.st_mtime * 1000L,
+                mode = stat.st_mode and 0x1FF,
+            )
+        }
         val attrs = try {
             Files.readAttributes(path.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
         } catch (e: IOException) {
@@ -326,41 +450,95 @@ object LocalFileTree {
         }
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：${target.name}")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")
-        // shortcut: expectedTarget 复核与 Files.move 不是原子的比较后替换，两步之间目标仍可能被并发修改；需 renameat2 等条件替换能力才能消除
-        if (overwrite && expectedTarget != null && targetState(target) != expectedTarget) {
-            throw IOException(changedMessage)
-        }
         if (!overwrite) {
             commitNoReplace(temp, target, expectedKey)
             return
         }
+        if (expectedTarget == null) {
+            try {
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (e: IOException) {
+                deleteTemp(temp, expectedKey)
+                throw IOException("无法替换文件，已保留原文件", e)
+            }
+            return
+        }
+        commitConditionalReplace(temp, target, expectedKey, expectedTarget, changedMessage)
+    }
+
+    /**
+     * 平台没有 renameat2 条件替换：先把目标原子移到随机备份名并核对仍是预期版本，再以不替换方式提交新文件。
+     * 目标在提交期间被并发替换时不会覆盖继任对象，而是保留备份并报告冲突。
+     * shortcut: 目标名在备份与提交之间短暂缺失；备份清理失败会留下隐藏备份文件；升级需 renameat2(RENAME_EXCHANGE) 等原子条件替换
+     */
+    private fun commitConditionalReplace(
+        temp: File,
+        target: File,
+        expectedKey: Any?,
+        expectedTarget: LocalTargetState,
+        changedMessage: String,
+    ) {
+        if (targetState(target) != expectedTarget) throw IOException(changedMessage)
+        val parent = target.parentFile ?: throw IOException("无法写入该目录")
+        val backup = File(parent, ".lumeterm-${System.nanoTime()}-${UUID.randomUUID().toString().replace("-", "")}.bak")
         try {
-            Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            Files.move(target.toPath(), backup.toPath(), StandardCopyOption.ATOMIC_MOVE)
         } catch (e: IOException) {
-            deleteTemp(temp, expectedKey)
+            if (targetState(target) != expectedTarget) throw IOException(changedMessage, e)
             throw IOException("无法替换文件，已保留原文件", e)
+        }
+        if (targetState(backup) != expectedTarget) {
+            if (!restoreBackup(backup, target)) {
+                throw IOException("目标在提交期间发生变化，已保留原文件与备份，请核对：${backup.name}")
+            }
+            throw IOException(changedMessage)
+        }
+        try {
+            commitNoReplace(temp, target, expectedKey, keepTempOnConflict = true)
+        } catch (e: PartialCommitException) {
+            throw PartialCommitException("${e.message}；原文件备份：${backup.name}", e)
+        } catch (e: Exception) {
+            if (!Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                if (!restoreBackup(backup, target)) {
+                    throw IOException("无法替换文件，已保留原文件与备份，请核对：${backup.name}", e)
+                }
+                throw e
+            }
+            throw IOException("目标在提交期间被创建，已保留原文件备份，请核对：${backup.name}", e)
+        }
+        if (expectedTarget.fileKey != null) {
+            runCatching { deleteTempIfOwned(backup, expectedTarget.fileKey) }
+        } else {
+            runCatching { Files.deleteIfExists(backup.toPath()) }
         }
     }
 
+    private fun restoreBackup(backup: File, target: File): Boolean {
+        if (Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) return false
+        return runCatching {
+            Files.move(backup.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        }.isSuccess
+    }
+
     /** 原子不替换提交：优先硬链接（link(2) 目标存在即 EEXIST），不支持硬链接的存储退回 CREATE_NEW 独占创建后复制 */
-    private fun commitNoReplace(temp: File, target: File, expectedKey: Any?) {
+    private fun commitNoReplace(temp: File, target: File, expectedKey: Any?, keepTempOnConflict: Boolean = false) {
         val targetPath = target.toPath()
         try {
             Files.createLink(targetPath, temp.toPath())
             deleteTemp(temp, expectedKey)
             return
         } catch (e: FileAlreadyExistsException) {
-            deleteTemp(temp, expectedKey)
+            if (!keepTempOnConflict) deleteTemp(temp, expectedKey)
             throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
         } catch (e: UnsupportedOperationException) {
             // 存储不支持硬链接，走独占创建
         } catch (e: IOException) {
             if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-                deleteTemp(temp, expectedKey)
+                if (!keepTempOnConflict) deleteTemp(temp, expectedKey)
                 throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
             }
         }
-        commitExclusiveCopy(temp, target, expectedKey)
+        commitExclusiveCopy(temp, target, expectedKey, keepTempOnConflict)
     }
 
     /**
@@ -369,9 +547,15 @@ object LocalFileTree {
      * 复制完成后按钉住 fd 的 fstat 身份复核目标路径仍指向本次创建的文件，被替换时报告失败。
      * shortcut: 复制期间目标路径仍可能被替换，只能在完成后复核；失败时不按路径删除目标，保留并提示核对；升级需 renameat2(RENAME_NOREPLACE) 等原子不替换提交
      */
-    internal fun commitExclusiveCopy(temp: File, target: File, expectedKey: Any? = null) {
+    internal fun commitExclusiveCopy(
+        temp: File,
+        target: File,
+        expectedKey: Any? = null,
+        keepTempOnConflict: Boolean = false,
+    ) {
         val targetPath = target.toPath()
         if (isAndroidRuntime) {
+            val tempMode = runCatching { Os.stat(temp.path) }.getOrNull()?.let { it.st_mode and 0x1FF }
             val fd = try {
                 Os.open(
                     target.path,
@@ -380,10 +564,11 @@ object LocalFileTree {
                     OsConstants.S_IRUSR or OsConstants.S_IWUSR,
                 )
             } catch (e: ErrnoException) {
-                deleteTemp(temp, expectedKey)
                 if (e.errno == OsConstants.EEXIST) {
+                    if (!keepTempOnConflict) deleteTemp(temp, expectedKey)
                     throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
                 }
+                deleteTemp(temp, expectedKey)
                 throw IOException("无法替换文件，已保留原文件", e)
             }
             val pin = try {
@@ -436,6 +621,7 @@ object LocalFileTree {
                 }
                 throw IOException("无法替换文件，已保留原文件", e)
             }
+            if (tempMode != null) runCatching { Os.fchmod(fd, tempMode) }
             try {
                 Os.close(fd)
             } catch (e: ErrnoException) {
@@ -459,16 +645,191 @@ object LocalFileTree {
                 Files.copy(temp.toPath(), out)
             }
         } catch (e: FileAlreadyExistsException) {
-            deleteTemp(temp, expectedKey)
+            if (!keepTempOnConflict) deleteTemp(temp, expectedKey)
             throw IOException("目标在传输期间被创建，已取消覆盖：${target.name}", e)
         } catch (e: IOException) {
-            deleteTemp(temp, expectedKey)
             if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                if (!keepTempOnConflict) deleteTemp(temp, expectedKey)
                 throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
             }
+            deleteTemp(temp, expectedKey)
             throw IOException("无法替换文件，已保留原文件", e)
         }
         deleteTemp(temp, expectedKey)
+    }
+}
+
+class LocalDirHandle internal constructor(
+    private val dir: File,
+    private val pfd: ParcelFileDescriptor?,
+    private val expectedKey: Any?,
+) : Closeable {
+    private var closed = false
+
+    private fun requireOpen() {
+        if (closed) throw IOException("目录已关闭：${dir.name}")
+    }
+
+    private fun procPath(): String = "/proc/self/fd/${pfd!!.fd}"
+
+    fun list(): List<LocalEntry> {
+        requireOpen()
+        if (pfd != null) {
+            val base = procPath()
+            val names = File(base).list() ?: throw IOException("无法读取目录：${dir.absolutePath}")
+            return sortLocalEntries(
+                names.filter { it != "." && it != ".." }.map { name ->
+                    val stat = try {
+                        Os.lstat("$base/$name")
+                    } catch (e: ErrnoException) {
+                        throw IOException("无法读取目录：${dir.absolutePath}", e)
+                    }
+                    val mode = stat.st_mode and OsConstants.S_IFMT
+                    LocalEntry(
+                        path = File(dir, name).absolutePath,
+                        name = name,
+                        isDir = mode == OsConstants.S_IFDIR,
+                        size = if (mode == OsConstants.S_IFREG) stat.st_size else 0L,
+                        modifiedAt = stat.st_mtime * 1000L,
+                        isLink = mode == OsConstants.S_IFLNK,
+                        fileKey = FileIdentity(stat.st_dev, stat.st_ino),
+                    )
+                },
+            )
+        }
+        LocalFileTree.requireSameDirectory(dir, expectedKey)
+        val children = dir.listFiles() ?: throw IOException("无法读取目录：${dir.absolutePath}")
+        return sortLocalEntries(
+            children.map { file ->
+                val attrs = try {
+                    Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (e: IOException) {
+                    throw IOException("无法读取目录：${dir.absolutePath}", e)
+                }
+                LocalEntry(
+                    path = file.absolutePath,
+                    name = file.name,
+                    isDir = attrs.isDirectory,
+                    size = if (attrs.isRegularFile) attrs.size() else 0L,
+                    modifiedAt = attrs.lastModifiedTime().toMillis(),
+                    isLink = attrs.isSymbolicLink,
+                    fileKey = attrs.fileKey(),
+                )
+            },
+        )
+    }
+
+    fun openFile(name: String, expectedKey: Any?): InputStream {
+        requireOpen()
+        val safeName = requireSafeChildName(name)
+        if (pfd != null) {
+            if (expectedKey == null) throw IOException("无法确认文件身份，已中止：$safeName")
+            val path = "${procPath()}/$safeName"
+            val pre = try {
+                Os.lstat(path)
+            } catch (e: ErrnoException) {
+                throw IOException("无法读取文件：$safeName", e)
+            }
+            if ((pre.st_mode and OsConstants.S_IFMT) != OsConstants.S_IFREG) {
+                throw IOException("文件在操作过程中发生变化，已中止：$safeName")
+            }
+            val fd = try {
+                Os.open(path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC, 0)
+            } catch (e: ErrnoException) {
+                throw IOException("无法读取文件：$safeName", e)
+            }
+            val stat = try {
+                Os.fstat(fd)
+            } catch (e: ErrnoException) {
+                runCatching { Os.close(fd) }
+                throw IOException("无法读取文件：$safeName", e)
+            }
+            val mode = stat.st_mode and OsConstants.S_IFMT
+            if (mode != OsConstants.S_IFREG) {
+                runCatching { Os.close(fd) }
+                throw IOException("文件在操作过程中发生变化，已中止：$safeName")
+            }
+            if (expectedKey != FileIdentity(stat.st_dev, stat.st_ino)) {
+                runCatching { Os.close(fd) }
+                throw IOException("文件在操作过程中发生变化，已中止：$safeName")
+            }
+            return FdInputStream(fd)
+        }
+        LocalFileTree.requireSameDirectory(dir, this.expectedKey)
+        val file = File(dir, safeName)
+        val attrs = try {
+            Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (e: IOException) {
+            throw IOException("无法读取文件：$safeName", e)
+        }
+        if (attrs.isSymbolicLink || !attrs.isRegularFile) throw IOException("文件在操作过程中发生变化，已中止：$safeName")
+        if (expectedKey != null && attrs.fileKey() != expectedKey) {
+            throw IOException("文件在操作过程中发生变化，已中止：$safeName")
+        }
+        return Files.newInputStream(file.toPath(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+    }
+
+    fun openDir(name: String, expectedKey: Any?): LocalDirHandle {
+        requireOpen()
+        val safeName = requireSafeChildName(name)
+        if (pfd != null) {
+            if (expectedKey == null) throw IOException("无法确认目录身份，已中止：$safeName")
+            val path = "${procPath()}/$safeName"
+            val pre = try {
+                Os.lstat(path)
+            } catch (e: ErrnoException) {
+                throw IOException("无法读取目录：$safeName", e)
+            }
+            if ((pre.st_mode and OsConstants.S_IFMT) != OsConstants.S_IFDIR) {
+                throw IOException("目录在操作过程中发生变化，已中止：$safeName")
+            }
+            val fd = try {
+                Os.open(path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC, 0)
+            } catch (e: ErrnoException) {
+                throw IOException("无法读取目录：$safeName", e)
+            }
+            val stat = try {
+                Os.fstat(fd)
+            } catch (e: ErrnoException) {
+                runCatching { Os.close(fd) }
+                throw IOException("无法读取目录：$safeName", e)
+            }
+            val mode = stat.st_mode and OsConstants.S_IFMT
+            if (mode != OsConstants.S_IFDIR) {
+                runCatching { Os.close(fd) }
+                throw IOException("目录在操作过程中发生变化，已中止：$safeName")
+            }
+            if (expectedKey != FileIdentity(stat.st_dev, stat.st_ino)) {
+                runCatching { Os.close(fd) }
+                throw IOException("目录在操作过程中发生变化，已中止：$safeName")
+            }
+            val childPfd = try {
+                ParcelFileDescriptor.dup(fd)
+            } catch (e: IOException) {
+                runCatching { Os.close(fd) }
+                throw IOException("无法读取目录：$safeName", e)
+            }
+            runCatching { Os.close(fd) }
+            return LocalDirHandle(File(dir, safeName), childPfd, expectedKey)
+        }
+        LocalFileTree.requireSameDirectory(dir, this.expectedKey)
+        val child = File(dir, safeName)
+        val attrs = try {
+            Files.readAttributes(child.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (e: IOException) {
+            throw IOException("无法读取目录：$safeName", e)
+        }
+        if (attrs.isSymbolicLink || !attrs.isDirectory) throw IOException("目录在操作过程中发生变化，已中止：$safeName")
+        if (expectedKey != null && attrs.fileKey() != expectedKey) {
+            throw IOException("目录在操作过程中发生变化，已中止：$safeName")
+        }
+        return LocalDirHandle(child, null, expectedKey)
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        pfd?.let { runCatching { it.close() } }
     }
 }
 

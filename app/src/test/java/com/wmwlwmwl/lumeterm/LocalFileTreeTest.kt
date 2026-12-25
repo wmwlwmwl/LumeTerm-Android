@@ -233,6 +233,89 @@ class LocalFileTreeTest {
     }
 
     @Test
+    fun opensDirectoryHandleAndReadsChildren() {
+        val root = Files.createTempDirectory("lumeterm-local-handle").toFile()
+        try {
+            File(root, "a.txt").writeText("hello")
+            File(root, "sub").mkdir()
+            File(root, "sub/b.txt").writeText("world")
+            LocalFileTree.openDir(root, LocalFileTree.directoryKey(root)).use { handle ->
+                val entries = handle.list()
+                assertEquals(listOf("sub", "a.txt"), entries.map { it.name })
+                val file = entries.first { it.name == "a.txt" }
+                handle.openFile(file.name, file.fileKey).use { input ->
+                    assertEquals("hello", input.readBytes().decodeToString())
+                }
+                val sub = entries.first { it.name == "sub" }
+                handle.openDir(sub.name, sub.fileKey).use { child ->
+                    val childEntries = child.list()
+                    assertEquals(listOf("b.txt"), childEntries.map { it.name })
+                    val b = childEntries.first()
+                    child.openFile(b.name, b.fileKey).use { input ->
+                        assertEquals("world", input.readBytes().decodeToString())
+                    }
+                }
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsChangedChildIdentityInDirectoryHandle() {
+        val root = Files.createTempDirectory("lumeterm-local-handle-change").toFile()
+        try {
+            assumeTrue("当前文件系统不提供 fileKey", hasFileKey(root))
+            val file = File(root, "a.txt").apply { writeText("old") }
+            LocalFileTree.openDir(root, LocalFileTree.directoryKey(root)).use { handle ->
+                val entry = handle.list().first { it.name == "a.txt" }
+                val replacement = File(root, "replacement.tmp").apply { writeText("new") }
+                Files.move(replacement.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                assertFailsWith<IOException> { handle.openFile(entry.name, entry.fileKey) }
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsSymlinkChildInDirectoryHandle() {
+        val root = Files.createTempDirectory("lumeterm-local-handle-link").toFile()
+        val outside = Files.createTempDirectory("lumeterm-local-handle-outside").toFile()
+        try {
+            val link = File(root, "link.txt")
+            val created = runCatching { Files.createSymbolicLink(link.toPath(), File(outside, "secret.txt").toPath()) }.isSuccess
+            assumeTrue("当前环境不支持创建符号链接", created)
+            File(outside, "secret.txt").writeText("secret")
+            LocalFileTree.openDir(root, LocalFileTree.directoryKey(root)).use { handle ->
+                val entry = handle.list().first { it.name == "link.txt" }
+                assertTrue(entry.isLink)
+                assertFailsWith<IOException> { handle.openFile(entry.name, entry.fileKey) }
+            }
+        } finally {
+            root.deleteRecursively()
+            outside.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun commitsOverwriteWithExpectedState() {
+        val root = Files.createTempDirectory("lumeterm-local-conditional").toFile()
+        try {
+            val target = File(root, "a.txt").apply { writeText("old") }
+            val expected = LocalFileTree.targetState(target)
+            assertTrue(expected != null)
+            val temp = LocalFileTree.createTempOutput(root, "a.txt").apply { writeText("new") }
+            LocalFileTree.commitTemp(temp, target, overwrite = true, expectedTarget = expected)
+            assertEquals("new", target.readText())
+            assertFalse(temp.exists())
+            assertEquals(listOf("a.txt"), root.list()?.toList())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun allowsBackslashInLocalNamesWhenNotWindowsSeparator() {
         val root = Files.createTempDirectory("lumeterm-local-backslash").toFile()
         try {

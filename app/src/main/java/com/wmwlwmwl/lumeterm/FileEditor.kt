@@ -217,7 +217,7 @@ fun writeLocalTextFile(file: File, bytes: ByteArray, expectedState: LocalTargetS
         LocalFileTree.commitTemp(
             opened.file,
             target,
-            overwrite = true,
+            overwrite = expected != null,
             expectedKey = opened.fileKey,
             expectedTarget = expected,
             changedMessage = "目标在保存期间发生变化，已取消保存，请重试",

@@ -326,6 +326,18 @@ class LocalStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
+    /** 同一端点与账号下其他主机密钥的待核对记录；主机密钥更换后仍提示用户通过可信途径核对旧目标 */
+    fun loadPendingCommitsForEndpoint(host: String, port: Int, username: String): List<Pair<String, PendingCommit>> {
+        val prefix = "pending_commits_${host}:${port}:${username}|"
+        return prefs.all.keys.asSequence()
+            .filter { it.startsWith(prefix) }
+            .flatMap { key ->
+                val identity = key.removePrefix("pending_commits_")
+                loadPendingCommits(identity).asSequence().map { identity to it }
+            }
+            .toList()
+    }
+
     fun addPendingCommit(identity: String, commit: PendingCommit): Boolean = synchronized(dataLock) {
         runCatching {
             val key = "pending_commits_${identity.trim()}"

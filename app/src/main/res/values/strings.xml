@@ -474,6 +474,7 @@
     <string name="sftp_pending_commit_ack">知道了</string>
     <string name="sftp_pending_commit_local">本机</string>
     <string name="sftp_pending_commit_remote">SFTP 主机</string>
+    <string name="sftp_pending_commit_other_hostkey">其他主机密钥</string>
     <string name="sftp_pending_commit_clear_failed">清除待确认记录失败，请重试</string>
     <string name="sftp_commit_record_clear_failed">待确认记录清理失败，下次启动若再次提示请确认</string>
     <string name="sftp_pending_commit_in_progress">有提交仍在进行，相关记录将在完成后自动清理或保留核对</string>

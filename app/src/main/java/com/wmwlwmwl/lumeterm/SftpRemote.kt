@@ -185,17 +185,17 @@ class SftpRemote(
         lstatOrNull(ch, path)?.let { RemoteStat(it.size, it.mTime.toLong() * 1000L, it.isDir, it.isLink) }
     }
 
-    /** 读取普通目标文件的属性与内容指纹；符号链接、目录或不存在返回 null */
-    suspend fun targetState(path: String): RemoteTargetState? = withChannel { ch ->
-        val attrs = lstatOrNull(ch, path)?.takeIf { !it.isLink && !it.isDir } ?: return@withChannel null
-        RemoteTargetState.from(attrs).copy(contentHash = hashChannel(ch, path))
+    /** 读取普通目标文件的属性与内容指纹；符号链接、目录、特殊文件或不存在返回 null */
+    suspend fun targetState(path: String, cancelled: () -> Boolean = { false }): RemoteTargetState? = withChannel { ch ->
+        val attrs = lstatOrNull(ch, path)?.takeIf { it.isReg && !it.isLink && !it.isDir } ?: return@withChannel null
+        RemoteTargetState.from(attrs).copy(contentHash = hashChannel(ch, path, cancelled))
     }
 
     /** 跟随符号链接读取目标属性（不含内容指纹），供编辑器加载与保存前复核真实目标 */
     suspend fun statState(path: String): RemoteTargetState? = withChannel { ch ->
         try {
             val attrs = ch.stat(quoteRemotePath(path))
-            if (attrs.isDir) null else RemoteTargetState.from(attrs)
+            if (!attrs.isReg) null else RemoteTargetState.from(attrs)
         } catch (e: SftpException) {
             if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) null else throw e
         }
@@ -203,11 +203,13 @@ class SftpRemote(
 
     suspend fun contentHash(path: String): String? = withChannel { ch -> hashChannel(ch, path) }
 
-    private fun hashChannel(ch: ChannelSftp, path: String): String? = try {
+    private fun hashChannel(ch: ChannelSftp, path: String, cancelled: () -> Boolean = { false }): String? = try {
+        if (cancelled()) throw CancellationException("cancelled")
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         ch.get(quoteRemotePath(path)).use { input ->
             val buffer = ByteArray(64 * 1024)
             while (true) {
+                if (cancelled()) throw CancellationException("cancelled")
                 val read = input.read(buffer)
                 if (read < 0) break
                 digest.update(buffer, 0, read)
@@ -224,14 +226,15 @@ class SftpRemote(
         expected: RemoteTargetState,
         message: String,
         checkHash: Boolean = true,
+        cancelled: () -> Boolean = { false },
     ) {
         val current = lstatOrNull(ch, target)
-        if (current == null || current.isLink || current.isDir ||
+        if (current == null || !current.isReg || current.isLink || current.isDir ||
             RemoteTargetState.from(current) != expected.copy(contentHash = null)
         ) {
             throw IOException(message)
         }
-        if (checkHash && expected.contentHash != null && hashChannel(ch, target) != expected.contentHash) {
+        if (checkHash && expected.contentHash != null && hashChannel(ch, target, cancelled) != expected.contentHash) {
             throw IOException(message)
         }
     }
@@ -352,23 +355,61 @@ class SftpRemote(
             try {
                 ch.rename(quoteRemotePath(oldPath), quoteRemotePath(newPath))
             } catch (e: Exception) {
-                runCatching { ch.rmdir(quoteRemotePath(newPath)) }
-                throw e
+                if (isServerRejection(e)) {
+                    runCatching { ch.rmdir(quoteRemotePath(newPath)) }
+                    throw e
+                }
+                throw IOException("重命名结果未知，新名称可能已创建，请核对：$newName", e)
             }
         } else {
-            // 文件：hardlink 原子不替换创建新名称，再删除旧名称；目标存在时 link 失败
+            // 文件：hardlink 原子不替换创建新名称；再把旧名称原子移到随机临时名并核对，避免删除并发保存的新版本
             try {
                 ch.hardlink(quoteRemotePath(oldPath), quoteRemotePath(newPath))
             } catch (e: Exception) {
                 if (lstatOrNull(ch, newPath) != null) throw IOException("已存在同名文件或文件夹：$newName", e)
                 throw IOException("服务器不支持不覆盖重命名，已保留原文件", e)
             }
+            // shortcut: SFTP v3 无 renameat2(RENAME_NOREPLACE)，用 hardlink 占新名 + rename 旧名到随机临时名再核对；临时名碰撞窗口极小，升级需服务端原子不替换重命名
+            var tempPath: String? = null
+            for (i in 0 until 4) {
+                val candidate = joinRemotePath(parentRemotePath(oldPath), ".lumeterm-rename-${randomHex(8)}.tmp")
+                if (lstatOrNull(ch, candidate) == null) {
+                    tempPath = candidate
+                    break
+                }
+            }
+            val temp = tempPath ?: throw IOException("重命名失败，新名称已创建，请核对并手动处理：$newName")
             try {
-                ch.rm(quoteRemotePath(oldPath))
+                ch.rename(quoteRemotePath(oldPath), quoteRemotePath(temp))
             } catch (e: Exception) {
-                val rolledBack = runCatching { ch.rm(quoteRemotePath(newPath)) }.isSuccess
-                if (rolledBack) throw IOException("重命名失败，已保留原文件", e)
-                throw IOException("重命名失败，新名称可能已创建，请核对：$newName", e)
+                if (isServerRejection(e)) {
+                    val oldExists = runCatching { lstatOrNull(ch, oldPath) != null }.getOrDefault(false)
+                    if (oldExists) {
+                        throw IOException("重命名失败，已保留原文件与新名称，请核对：$newName", e)
+                    }
+                }
+                throw IOException("重命名结果未知，新名称可能已创建，请核对：$newName", e)
+            }
+            val same = try {
+                sameRemoteFile(ch, temp, newPath)
+            } catch (e: Exception) {
+                throw IOException("重命名结果未知，新名称可能已创建，请核对：$newName", e)
+            }
+            if (!same) {
+                val restored = lstatOrNull(ch, oldPath) == null &&
+                    runCatching { ch.rename(quoteRemotePath(temp), quoteRemotePath(oldPath)) }.isSuccess
+                if (restored) {
+                    throw IOException("旧名称在重命名期间被修改，已保留新旧两个名称，请核对：$newName")
+                }
+                throw IOException("旧名称在重命名期间被修改，已保留临时名称，请核对：$temp 与 $newName")
+            }
+            try {
+                ch.rm(quoteRemotePath(temp))
+            } catch (e: Exception) {
+                if (isServerRejection(e)) {
+                    throw IOException("重命名已创建新名称，但临时名称未能删除，请核对：$temp 与 $newName", e)
+                }
+                throw IOException("重命名结果未知，新名称可能已创建，请核对：$newName", e)
             }
         }
     }
@@ -400,7 +441,7 @@ class SftpRemote(
         if (existing?.isDir == true) throw IOException("已存在同名文件夹：$name")
         if (!overwrite && existing != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
         if (overwrite && expectedTarget != null) {
-            verifyTargetState(ch, target, expectedTarget, "目标在传输期间发生变化，已取消覆盖，请重试")
+            verifyTargetState(ch, target, expectedTarget, "目标在传输期间发生变化，已取消覆盖，请重试", cancelled = cancelled)
         }
         val monitor = progressMonitor(cancelled, onProgress)
         var stagingDir: String? = null
@@ -423,7 +464,7 @@ class SftpRemote(
             if (latest?.isDir == true) throw IOException("已存在同名文件夹：$name")
             if (!overwrite && latest != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
             if (overwrite && expectedTarget != null) {
-                verifyTargetState(ch, target, expectedTarget, "目标在传输期间发生变化，已取消覆盖，请重试", checkHash = false)
+                verifyTargetState(ch, target, expectedTarget, "目标在传输期间发生变化，已取消覆盖，请重试", checkHash = false, cancelled = cancelled)
             }
             if (latest != null) {
                 applyOwnerAndPerms(ch, temp, latest, "无法保留原文件所有者或权限，已取消上传")
@@ -437,7 +478,7 @@ class SftpRemote(
             if (beforeCommit?.isDir == true) throw IOException("已存在同名文件夹：$name")
             if (!overwrite && beforeCommit != null) throw IOException("目标在传输期间被创建，已取消覆盖：$name")
             if (overwrite && expectedTarget != null) {
-                verifyTargetState(ch, target, expectedTarget, "目标在传输期间发生变化，已取消覆盖，请重试")
+                verifyTargetState(ch, target, expectedTarget, "目标在传输期间发生变化，已取消覆盖，请重试", cancelled = cancelled)
             }
             if (!sameFileState(latest, beforeCommit)) {
                 throw IOException("目标在传输期间发生变化，已取消上传，请重试")
@@ -623,6 +664,21 @@ class SftpRemote(
     private fun sameFileState(a: SftpATTRS?, b: SftpATTRS?): Boolean {
         if (a == null || b == null) return a == null && b == null
         return a.permissions == b.permissions && a.getUId() == b.getUId() && a.getGId() == b.getGId()
+    }
+
+    /** SFTP v3 属性无 inode：先比较属性，再比较内容指纹，确认两个名称仍指向同一版本 */
+    private fun sameRemoteFile(ch: ChannelSftp, a: String, b: String): Boolean {
+        val attrsA = lstatOrNull(ch, a) ?: return false
+        val attrsB = lstatOrNull(ch, b) ?: return false
+        if (!attrsA.isReg || !attrsB.isReg || attrsA.isLink || attrsB.isLink || attrsA.isDir || attrsB.isDir) return false
+        if (attrsA.size != attrsB.size || attrsA.mTime != attrsB.mTime ||
+            attrsA.permissions != attrsB.permissions || attrsA.getUId() != attrsB.getUId() || attrsA.getGId() != attrsB.getGId()
+        ) {
+            return false
+        }
+        val hashA = hashChannel(ch, a) ?: return false
+        val hashB = hashChannel(ch, b) ?: return false
+        return hashA == hashB
     }
 
     private fun deleteRecursive(ch: ChannelSftp, path: String) {
