@@ -96,6 +96,20 @@ class LocalFileTreeTest {
     }
 
     @Test
+    fun opensTempOutputExclusivelyAndCommits() {
+        val root = Files.createTempDirectory("lumeterm-local-temp").toFile()
+        try {
+            val (temp, out) = LocalFileTree.openTempOutput(root, "a.txt")
+            out.use { it.write("data".toByteArray()) }
+            LocalFileTree.commitTemp(temp, File(root, "a.txt"), overwrite = false)
+            assertEquals("data", File(root, "a.txt").readText())
+            assertFalse(temp.exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun commitsExclusiveCopyWithoutReplacingExistingTarget() {
         val root = Files.createTempDirectory("lumeterm-local-exclusive").toFile()
         try {

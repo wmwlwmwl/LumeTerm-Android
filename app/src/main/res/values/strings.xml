@@ -472,6 +472,9 @@
     <string name="sftp_pending_commit_title">上次传输未确认</string>
     <string name="sftp_pending_commit_message">上次传输在提交期间中断，以下目标可能已写入，请核对：%1$s</string>
     <string name="sftp_pending_commit_ack">知道了</string>
+    <string name="sftp_pending_commit_local">本机</string>
+    <string name="sftp_pending_commit_remote">SFTP 主机</string>
+    <string name="sftp_pending_commit_clear_failed">清除待确认记录失败，请重试</string>
     <string name="sftp_transfer_cancelled">传输已取消</string>
     <string name="sftp_transfer_cancelled_partial">传输已取消，已完成 %1$d 个文件</string>
     <string name="sftp_transfer_failed">传输失败：%1$s</string>
@@ -510,6 +513,10 @@
     <string name="editor_error_write_dir">无法写入该目录</string>
     <string name="editor_error_unencodable">当前编码无法保存部分字符</string>
     <string name="editor_too_large_to_save">文件超过 2 MB，无法保存</string>
+    <string name="editor_error_target_changed">目标已变为符号链接或文件夹，已取消保存</string>
+    <string name="editor_error_target_changed_retry">目标在保存期间发生变化，已取消保存，请重试</string>
+    <string name="editor_error_owner_perms">无法保留原文件所有者或权限，已取消保存</string>
+    <string name="editor_error_pending_commit">无法记录待确认提交，已取消操作</string>
     <string name="editor_loading">加载中…</string>
     <string name="editor_saved">已保存</string>
     <string name="editor_saved_with_new_edits">已保存，但保存期间有新修改</string>

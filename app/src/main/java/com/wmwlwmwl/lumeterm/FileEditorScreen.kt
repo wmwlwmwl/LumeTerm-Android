@@ -186,6 +186,7 @@ internal fun FileEditorScreen(
                 val bytes = withContext(Dispatchers.IO) { encodeText(text, d.charset, d.lineEnding, d.bom) }
                 if (bytes.size > MAX_EDIT_BYTES) throw IOException("文件超过 2 MB，无法保存")
                 var conflictDetected = false
+                var remoteCommitId: String? = null
                 // 冲突检查与写入放在同一 IO 块，缩小检查后被外部修改的窗口；写入不可取消，避免半截文件
                 val newStamp = withContext(NonCancellable + Dispatchers.IO) {
                     if (!force) {
@@ -210,7 +211,7 @@ internal fun FileEditorScreen(
                         }.getOrNull()
                     } else {
                         val r = remote ?: throw IOException("SFTP 未连接")
-                        r.writeBytes(target.path, bytes)
+                        remoteCommitId = r.writeBytes(target.path, bytes, force)
                         // 写入已提交；回读内容与本次写入一致且前后文件戳一致才作为已核验基线（远程戳只有秒级精度）
                         runCatching {
                             val before = r.stat(target.path)?.let { FileStamp(it.size, it.modifiedAt) }
@@ -230,7 +231,7 @@ internal fun FileEditorScreen(
                 stampUnverified = committedUnverified
                 onSaved()
                 // 结果已交付页面后再清除待确认记录；页面在此之前销毁则保留记录供下次核对
-                if (target.pane == Pane.Remote) remote?.acknowledgeCommit(target.path)
+                remoteCommitId?.let { remote?.acknowledgeCommit(it) }
                 val stillSame = editorRef.value?.text?.toString() == text
                 if (stillSame) {
                     dirty = false

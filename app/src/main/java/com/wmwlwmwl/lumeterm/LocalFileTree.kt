@@ -3,12 +3,17 @@ package com.wmwlwmwl.lumeterm
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.UUID
+
+/** 目标可能已创建但内容未确认完整，需要保留待确认记录供用户核对 */
+class PartialCommitException(message: String, cause: Throwable) : IOException(message, cause)
 
 data class LocalEntry(
     val path: String,
@@ -119,10 +124,28 @@ object LocalFileTree {
         return File.createTempFile(".$name.", ".lumeterm.tmp", dir)
     }
 
+    /** 以 O_EXCL + NOFOLLOW 创建并打开临时文件，返回的流绑定本次创建的 inode，不按路径重新打开 */
+    fun openTempOutput(dir: File, name: String): Pair<File, OutputStream> {
+        val target = File(dir, requireSafeChildName(name))
+        if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：$name")
+        if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：$name")
+        val temp = File(dir, ".lumeterm-${System.nanoTime()}-${UUID.randomUUID().toString().replace("-", "")}.tmp")
+        val out = Files.newOutputStream(
+            temp.toPath(),
+            StandardOpenOption.CREATE_NEW,
+            StandardOpenOption.WRITE,
+            LinkOption.NOFOLLOW_LINKS,
+        )
+        return temp to out
+    }
+
     fun commitTemp(temp: File, target: File, overwrite: Boolean = true) {
         val parent = target.parentFile ?: throw IOException("无法写入该目录")
         requireSafeChildName(target.name)
         if (temp.parentFile?.canonicalFile != parent.canonicalFile) throw IOException("临时文件位置不正确")
+        if (Files.isSymbolicLink(temp.toPath()) || !Files.isRegularFile(temp.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            throw IOException("临时文件已被替换，已取消提交")
+        }
         if (Files.isSymbolicLink(target.toPath())) throw IOException("目标是符号链接，已拒绝覆盖：${target.name}")
         if (target.exists() && target.isDirectory) throw IOException("已存在同名文件夹：${target.name}")
         if (!overwrite) {
@@ -174,7 +197,7 @@ object LocalFileTree {
         } catch (e: IOException) {
             temp.delete()
             if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-                throw IOException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
+                throw PartialCommitException("目标已创建但内容未确认完整，请核对后手动处理：${target.name}", e)
             }
             throw IOException("无法替换文件，已保留原文件", e)
         }

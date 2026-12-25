@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -36,6 +37,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -59,7 +61,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
@@ -176,7 +177,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     var pendingOverwrite by remember { mutableStateOf<OverwritePrompt?>(null) }
     var showLeaveConfirm by remember { mutableStateOf(false) }
     var leaving by remember { mutableStateOf(false) }
-    var pendingCommitNotice by remember(conn.id) { mutableStateOf<List<String>?>(null) }
+    var pendingCommitNotice by remember(conn.id) { mutableStateOf<List<PendingCommit>?>(null) }
     var editing by remember { mutableStateOf<EditTarget?>(null) }
 
     fun leave() {
@@ -397,7 +398,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             if (progress.cancelled.get()) throw CancellationException("cancelled")
             // 不跟随符号链接，避免目录链接成环时无限递归
             if (child.isLink) continue
-            // 目录被替换为链接或其他目录时中止，避免把子项写进继任目录
+            // 目录被替换为链接或非目录时中止；SFTP v3 属性无 inode，无法识别同名普通目录替换
             r.verifyDirectory(remoteDir)
             val safeName = sanitizeRemoteChildName(child.name)
             val target = joinRemotePath(remoteDir, safeName)
@@ -405,7 +406,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 uploadLocalDir(r, File(child.path), target, progress, allowOverwrite)
             } else {
                 val base = progress.done.get()
-                r.uploadFile(
+                val commitId = r.uploadFile(
                     remotePath = target,
                     size = child.size,
                     openInput = { LocalFileTree.openInput(File(child.path)) },
@@ -414,7 +415,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     overwrite = allowOverwrite,
                     onWarning = { progress.addWarning(it) },
                 )
-                r.acknowledgeCommit(target)
+                r.acknowledgeCommit(commitId)
                 progress.completed.incrementAndGet()
             }
         }
@@ -434,23 +435,36 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         var temp: File? = null
         var committed = false
         try {
-            val tempFile = withContext(Dispatchers.IO) {
-                LocalFileTree.createTempOutput(dir, safeName).also { temp = it }
-            }
+            withContext(Dispatchers.IO) { LocalFileTree.requireSameDirectory(dir, dirKey) }
             val base = progress.done.get()
             r.downloadFile(
                 remotePath = remoteFull,
-                openOutput = { FileOutputStream(tempFile, false) },
+                openOutput = {
+                    val opened = LocalFileTree.openTempOutput(dir, safeName)
+                    temp = opened.first
+                    opened.second
+                },
                 cancelled = { progress.cancelled.get() },
                 onProgress = { progress.done.set(base + it) },
             )
             if (progress.cancelled.get()) throw CancellationException("cancelled")
+            val tempFile = temp ?: throw IOException("临时文件未创建")
             withContext(Dispatchers.IO) { LocalFileTree.requireSameDirectory(dir, dirKey) }
-            r.markPendingCommit(target.absolutePath)
-            withContext(Dispatchers.IO) { LocalFileTree.commitTemp(tempFile, target, overwrite) }
+            val commitId = r.markPendingCommit(target.absolutePath)
+            try {
+                withContext(Dispatchers.IO) { LocalFileTree.commitTemp(tempFile, target, overwrite) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: PartialCommitException) {
+                throw e
+            } catch (e: Exception) {
+                // 明确未提交（冲突/目标为链接或目录/移动失败）：只清理本次记录
+                withContext(NonCancellable) { r.acknowledgeCommit(commitId) }
+                throw e
+            }
             committed = true
             progress.completed.incrementAndGet()
-            r.acknowledgeCommit(target.absolutePath)
+            r.acknowledgeCommit(commitId)
         } finally {
             val created = temp
             if (!committed && created != null) {
@@ -530,7 +544,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         uploadLocalDir(r, source, targetPath, progress, overwrite)
                     } else {
                         val base = progress.done.get()
-                        r.uploadFile(
+                        val commitId = r.uploadFile(
                             remotePath = targetPath,
                             size = entry.size,
                             openInput = { LocalFileTree.openInput(source) },
@@ -539,7 +553,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             overwrite = overwrite,
                             onWarning = { progress.addWarning(it) },
                         )
-                        r.acknowledgeCommit(targetPath)
+                        r.acknowledgeCommit(commitId)
                         progress.completed.incrementAndGet()
                     }
                 }
@@ -1213,6 +1227,11 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
 
     pendingCommitNotice?.let { targets ->
+        val localLabel = stringResource(R.string.sftp_pending_commit_local)
+        val remoteLabel = stringResource(R.string.sftp_pending_commit_remote)
+        val body = targets.joinToString("\n") { item ->
+            "${if (item.side == PENDING_SIDE_LOCAL) localLabel else remoteLabel}：${item.target}"
+        }
         Dialog(onDismissRequest = {}) {
             LuminDialogCard {
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1222,14 +1241,20 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         color = LuminColors.TextPrimary,
                     )
                     Text(
-                        stringResource(R.string.sftp_pending_commit_message, targets.joinToString("\n")),
+                        stringResource(R.string.sftp_pending_commit_message, body),
+                        modifier = Modifier
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
                         style = MaterialTheme.typography.bodyMedium,
                         color = LuminColors.TextSecondary,
                     )
                     LuminPrimaryButton(
                         onClick = {
-                            store.clearPendingCommits(pendingCommitIdentity(conn))
-                            pendingCommitNotice = null
+                            if (store.clearPendingCommits(pendingCommitIdentity(conn))) {
+                                pendingCommitNotice = null
+                            } else {
+                                message = context.getString(R.string.sftp_pending_commit_clear_failed)
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text(stringResource(R.string.sftp_pending_commit_ack)) }

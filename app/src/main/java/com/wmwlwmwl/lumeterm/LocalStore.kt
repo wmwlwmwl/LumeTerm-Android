@@ -52,6 +52,15 @@ data class SftpConfig(
     val maxBackups: Int = 0,
 )
 
+const val PENDING_SIDE_REMOTE = "remote"
+const val PENDING_SIDE_LOCAL = "local"
+
+data class PendingCommit(
+    val id: String,
+    val side: String,
+    val target: String,
+)
+
 class LocalStore(context: Context) {
     companion object {
         // 进程级共享：Activity 重建（如切换语言）后新旧 LocalStore 实例仍共用同一代次与锁
@@ -286,32 +295,48 @@ class LocalStore(context: Context) {
         prefs.edit().putBoolean("migration_guide_dismissed", true).apply()
     }
 
-    fun loadPendingCommits(identity: String): List<String> {
+    fun loadPendingCommits(identity: String): List<PendingCommit> {
         val raw = prefs.getString("pending_commits_${identity.trim()}", "").orEmpty()
         if (raw.isBlank()) return emptyList()
         return runCatching {
             val arr = org.json.JSONArray(raw)
-            (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotBlank() } }
+            (0 until arr.length()).mapNotNull { i ->
+                val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = obj.optString("id")
+                val target = obj.optString("target")
+                if (id.isBlank() || target.isBlank()) {
+                    null
+                } else {
+                    PendingCommit(id = id, side = obj.optString("side").ifBlank { PENDING_SIDE_REMOTE }, target = target)
+                }
+            }
         }.getOrDefault(emptyList())
     }
 
-    fun addPendingCommit(identity: String, target: String): Boolean {
+    fun addPendingCommit(identity: String, commit: PendingCommit): Boolean = runCatching {
         val key = "pending_commits_${identity.trim()}"
-        val list = loadPendingCommits(identity).toMutableList()
-        if (target !in list) list.add(target)
-        return prefs.edit().putString(key, org.json.JSONArray(list).toString()).commit()
-    }
+        val list = loadPendingCommits(identity) + commit
+        prefs.edit().putString(key, pendingCommitsJson(list)).commit()
+    }.getOrDefault(false)
 
-    fun removePendingCommit(identity: String, target: String): Boolean {
+    fun removePendingCommit(identity: String, id: String): Boolean = runCatching {
         val key = "pending_commits_${identity.trim()}"
-        val list = loadPendingCommits(identity).filter { it != target }
+        val list = loadPendingCommits(identity).filter { it.id != id }
         val editor = prefs.edit()
-        if (list.isEmpty()) editor.remove(key) else editor.putString(key, org.json.JSONArray(list).toString())
-        return editor.commit()
-    }
+        if (list.isEmpty()) editor.remove(key) else editor.putString(key, pendingCommitsJson(list))
+        editor.commit()
+    }.getOrDefault(false)
 
     fun clearPendingCommits(identity: String): Boolean =
         prefs.edit().remove("pending_commits_${identity.trim()}").commit()
+
+    private fun pendingCommitsJson(list: List<PendingCommit>): String {
+        val arr = org.json.JSONArray()
+        for (item in list) {
+            arr.put(org.json.JSONObject().put("id", item.id).put("side", item.side).put("target", item.target))
+        }
+        return arr.toString()
+    }
 
     fun loadTerminalFontSize() = prefs.getInt("terminal_font_size", 8)
 
