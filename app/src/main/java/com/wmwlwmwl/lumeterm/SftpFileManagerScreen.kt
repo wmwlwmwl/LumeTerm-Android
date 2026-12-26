@@ -112,7 +112,7 @@ private data class OverwritePrompt(
     val name: String,
     val count: Int,
     val hasDir: Boolean,
-    val unverified: Boolean = false,
+    val unverifiedCount: Int = 0,
     val proceed: () -> Unit,
 )
 
@@ -762,7 +762,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     name = existing.first().first.name,
                     count = existing.size,
                     hasDir = existing.any { it.third.isDir },
-                    unverified = precheck.second.values.any { it.contentHash == null },
+                    unverifiedCount = precheck.second.values.count { it.contentHash == null },
                     proceed = proceed,
                 )
             } else {
@@ -1663,8 +1663,14 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         ActionConfirmDialog(
             title = stringResource(R.string.sftp_overwrite_title),
             text = when {
-                prompt.unverified && prompt.count > 1 -> stringResource(R.string.sftp_overwrite_unverified_message_multi, prompt.count)
-                prompt.unverified -> stringResource(R.string.sftp_overwrite_unverified_message, prompt.name)
+                prompt.unverifiedCount > 0 && prompt.hasDir && prompt.count > 1 ->
+                    stringResource(R.string.sftp_overwrite_unverified_dir_message_multi, prompt.unverifiedCount)
+                prompt.unverifiedCount > 0 && prompt.hasDir ->
+                    stringResource(R.string.sftp_overwrite_unverified_dir_message, prompt.name)
+                prompt.unverifiedCount > 0 && prompt.count > 1 ->
+                    stringResource(R.string.sftp_overwrite_unverified_message_multi, prompt.unverifiedCount)
+                prompt.unverifiedCount > 0 ->
+                    stringResource(R.string.sftp_overwrite_unverified_message, prompt.name)
                 prompt.hasDir && prompt.count > 1 -> stringResource(R.string.sftp_overwrite_dir_message_multi, prompt.count)
                 prompt.hasDir -> stringResource(R.string.sftp_overwrite_dir_message, prompt.name)
                 prompt.count > 1 -> stringResource(R.string.sftp_overwrite_message_multi, prompt.count)

@@ -468,6 +468,8 @@ Local data is unaffected.</string>
     <string name="sftp_overwrite_message">%1$s already exists. Continuing will overwrite files with the same name.</string>
     <string name="sftp_overwrite_unverified_message">The existing content of %1$s cannot be read. Continuing will overwrite it without content verification.</string>
     <string name="sftp_overwrite_unverified_message_multi">The existing content of %1$d targets cannot be read. Continuing will overwrite them without content verification.</string>
+    <string name="sftp_overwrite_unverified_dir_message">The existing content of %1$s cannot be read. Continuing will merge folders, overwrite files with the same name inside, and skip content verification.</string>
+    <string name="sftp_overwrite_unverified_dir_message_multi">The existing content of %1$d targets cannot be read. Continuing will merge folders, overwrite files with the same name inside, and skip content verification.</string>
     <string name="sftp_overwrite_message_multi">%1$d targets already exist. Continuing will overwrite them.</string>
     <string name="sftp_overwrite_dir_message">%1$s already exists (including folders). Continuing will overwrite top-level files with the same name and merge folders, overwriting files with the same name inside.</string>
     <string name="sftp_overwrite_dir_message_multi">%1$d targets already exist (including folders). Continuing will overwrite top-level files with the same name and merge folders, overwriting files with the same name inside.</string>
@@ -565,6 +567,7 @@ Local data is unaffected.</string>
     <string name="editor_conflict_title">File changed</string>
     <string name="editor_conflict_message">The file changed since it was opened. Overwrite it?</string>
     <string name="editor_conflict_unverified_message">The last save was committed, but the current file state could not be verified. Reload to check the content, or overwrite.</string>
+    <string name="editor_conflict_unknown_message">The last save result is unknown; the file may have been written. Reload to check the content, or overwrite.</string>
     <string name="editor_reload">Reload</string>
     <string name="editor_overwrite">Overwrite</string>
     <string name="license_third_party">Third-party components: Sora Editor (LGPL-2.1, https://github.com/Rosemoe/sora-editor); syntax highlighting grammars from the Sora Editor sample and VS Code (MIT); JSch, Bouncy Castle, Termux terminal-emulator and others remain under their own licenses.</string>

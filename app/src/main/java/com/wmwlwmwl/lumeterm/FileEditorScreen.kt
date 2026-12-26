@@ -51,6 +51,7 @@ import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -81,6 +82,7 @@ internal fun FileEditorScreen(
     var localState by remember(target) { mutableStateOf<LocalTargetState?>(null) }
     var remoteState by remember(target) { mutableStateOf<RemoteTargetState?>(null) }
     var stampUnverified by remember(target) { mutableStateOf(false) }
+    var resultUnknown by remember(target) { mutableStateOf(false) }
     var dirty by remember(target) { mutableStateOf(false) }
     var saving by remember(target) { mutableStateOf(false) }
     var reloading by remember(target) { mutableStateOf(false) }
@@ -137,6 +139,7 @@ internal fun FileEditorScreen(
             localState = newLocalState
             remoteState = newRemoteState
             stampUnverified = false
+            resultUnknown = false
             dirty = false
         } catch (e: CancellationException) {
             throw e
@@ -267,9 +270,14 @@ internal fun FileEditorScreen(
                         localState = newLocalState
                         remoteState = newRemoteState
                         stampUnverified = committedUnverified
+                        resultUnknown = false
                         onSaved()
-                        // 结果已交付页面后再清除待确认记录；页面在此之前销毁则保留记录供下次核对
-                        val recordCleared = remoteCommitId?.let { remote?.acknowledgeCommit(it) } ?: true
+                        // 结果已交付页面后再清除待确认记录；页面已销毁则保留记录供下次核对
+                        val recordCleared = if (remoteCommitId != null) {
+                            if (scope.isActive) remote?.acknowledgeCommit(remoteCommitId) ?: true else false
+                        } else {
+                            true
+                        }
                         val stillSame = editorRef.value?.text?.toString() == text
                         if (stillSame) {
                             dirty = false
@@ -287,6 +295,7 @@ internal fun FileEditorScreen(
                 throw e
             } catch (e: ReplaceResultUnknownException) {
                 stampUnverified = true
+                resultUnknown = true
                 val errorText = context.editorErrorText(e)
                 saveError = errorText
                 message = context.getString(R.string.editor_save_failed, errorText)
@@ -477,7 +486,11 @@ internal fun FileEditorScreen(
                     Text(stringResource(R.string.editor_conflict_title), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
                     Text(
                         stringResource(
-                            if (stampUnverified) R.string.editor_conflict_unverified_message else R.string.editor_conflict_message,
+                            when {
+                                resultUnknown -> R.string.editor_conflict_unknown_message
+                                stampUnverified -> R.string.editor_conflict_unverified_message
+                                else -> R.string.editor_conflict_message
+                            },
                         ),
                         style = MaterialTheme.typography.bodyMedium,
                         color = LuminColors.TextSecondary,

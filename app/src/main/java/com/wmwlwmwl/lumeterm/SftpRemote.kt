@@ -448,13 +448,13 @@ class SftpRemote(
         var failure: Throwable? = null
         var expectedUid = attrs.getUId()
         var expectedGid = attrs.getGId()
-        var expectedMode = attrs.permissions and 0x1FF
+        var expectedMode = attrs.permissions and 0xFFF
         try {
             val pinned = lstatOrNull(ch, pin) ?: throw IOException("无法确认目标对象，已取消")
             if (!samePinnedFile(attrs, pinned)) throw IOException("目标在修改权限前发生变化，已取消")
             val originalUid = pinned.getUId()
             val originalGid = pinned.getGId()
-            val originalMode = pinned.permissions and 0x1FF
+            val originalMode = pinned.permissions and 0xFFF
             val targetUid = uid
             val targetGid = gid
             val changeUid = targetUid != null && targetUid != originalUid
@@ -487,13 +487,13 @@ class SftpRemote(
                 val restored = finalAttrs != null &&
                     finalAttrs.getUId() == originalUid &&
                     finalAttrs.getGId() == originalGid &&
-                    (finalAttrs.permissions and 0x1FF) == originalMode
+                    (finalAttrs.permissions and 0xFFF) == originalMode
                 expectedUid = originalUid
                 expectedGid = originalGid
                 expectedMode = originalMode
                 if (restored) throw IOException("无法修改权限或属主属组，已恢复原状态", e)
                 val actual = finalAttrs?.let {
-                    "当前 uid=${it.getUId()} gid=${it.getGId()} 权限=${(it.permissions and 0x1FF).toString(8).padStart(3, '0')}"
+                    "当前 uid=${it.getUId()} gid=${it.getGId()} 权限=${(it.permissions and 0xFFF).toString(8).padStart(4, '0')}"
                 } ?: "无法读取当前状态"
                 throw IOException("无法修改权限或属主属组，部分修改可能已生效，请重新读取实际状态（$actual）", e)
             }
@@ -504,7 +504,7 @@ class SftpRemote(
         val pinStillOurs = current != null && current.isReg && !current.isLink &&
             current.size == attrs.size && current.mTime == attrs.mTime &&
             current.getUId() == expectedUid && current.getGId() == expectedGid &&
-            (current.permissions and 0x1FF) == expectedMode
+            (current.permissions and 0xFFF) == expectedMode
         val pinRemoved = if (pinStillOurs) runCatching { ch.rm(quoteRemotePath(pin)) }.isSuccess else false
         val dirRemoved = if (pinRemoved) runCatching { ch.rmdir(quoteRemotePath(dir)) }.isSuccess else false
         val cleanupOk = pinRemoved && dirRemoved
@@ -571,7 +571,7 @@ class SftpRemote(
                 val note = if (noted) "" else "；待确认记录说明更新失败，请按新名称核对"
                 throw IOException("无法清理占位标记，已取消重命名：$newName$note", e)
             }
-            // shortcut: SFTP v3 无原子不替换目录重命名；用随机标记确认占位归属，移除标记与 rename 之间仍有极小替换窗口，升级需服务端原子不替换重命名
+            // shortcut: SFTP v3 无原子不替换目录重命名；mkdir 至 rename 之间的同名路径可被替换为空目录，随机标记检查不能证明占位归属，rename 会替换该空目录，升级需服务端原子不替换重命名
             try {
                 ch.rename(quoteRemotePath(oldPath), quoteRemotePath(newPath))
             } catch (e: Exception) {
@@ -738,14 +738,7 @@ class SftpRemote(
                 throw IOException("目标在传输期间发生变化，已取消上传，请重试")
             }
             if (cancelled()) throw CancellationException("cancelled")
-            val stagingId = stagingCommitId ?: throw IOException("无法记录待确认提交，已取消操作")
-            val commitId = if (updatePendingCommit(stagingId, target)) {
-                stagingId
-            } else {
-                removePendingCommit(stagingId)
-                markPendingCommitBlocking(target, PENDING_SIDE_REMOTE)
-            }
-            stagingCommitId = null
+            val commitId = markPendingCommitBlocking(target, PENDING_SIDE_REMOTE)
             if (cancelled()) {
                 removePendingCommit(commitId)
                 throw CancellationException("cancelled")
@@ -770,31 +763,33 @@ class SftpRemote(
             }
             // 已知成功：在同一不可取消段内确认记录，避免调用方恢复时被取消而留下误报
             removePendingCommit(commitId)
-            if (!overwrite) {
-                // 只有删除成功才清除待清理路径；失败时保留提交成功状态并提示遗留的暂存文件
-                if (runCatching { ch.rm(quoteRemotePath(temp)) }.isSuccess) {
-                    tempPath = null
-                } else {
-                    onWarning("已上传，但暂存文件未能删除，请手动清理：$temp")
-                }
+            val cleaned = cleanupStaging(ch, dir, temp)
+            val stagingId = stagingCommitId
+            if (cleaned) {
+                stagingId?.let { removePendingCommit(it) }
             } else {
-                tempPath = null
+                stagingId?.let { LocalStore.clearPendingCommitActive(it) }
+                onWarning("已上传，但暂存文件未能删除，请手动清理：$temp（目录：$dir）")
             }
-            runCatching { ch.rmdir(quoteRemotePath(dir)) }
+            stagingCommitId = null
             stagingDir = null
+            tempPath = null
             commitId
         } catch (e: Exception) {
             val dir = stagingDir
             val temp = tempPath
+            var leftover: String? = null
             if (dir != null && temp != null) {
                 val cleaned = cleanupStaging(ch, dir, temp)
                 val stagingId = stagingCommitId
                 if (stagingId != null) {
                     if (cleaned) removePendingCommit(stagingId) else LocalStore.clearPendingCommitActive(stagingId)
                 }
+                if (!cleaned) leftover = "暂存文件未能清理，请核对：$temp（目录：$dir）"
             }
             // 提交已发出后即使收到取消请求，也必须把结果（成功/未知/失败）交给调用方，不能改抛取消
             if (cancelled() && !commitAttempted) throw CancellationException("cancelled")
+            if (leftover != null && e is IOException) throw IOException("${e.message}；$leftover", e)
             throw e
         }
     }

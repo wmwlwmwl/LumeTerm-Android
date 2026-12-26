@@ -469,6 +469,8 @@
     <string name="sftp_overwrite_message">%1$s 已存在，继续将覆盖同名文件。</string>
     <string name="sftp_overwrite_unverified_message">无法读取 %1$s 的现有内容，继续将覆盖且不做内容核验。</string>
     <string name="sftp_overwrite_unverified_message_multi">有 %1$d 项目标内容无法读取，继续将覆盖且不做内容核验。</string>
+    <string name="sftp_overwrite_unverified_dir_message">无法读取 %1$s 的现有内容；继续将合并文件夹、覆盖其中同名文件，且不做内容核验。</string>
+    <string name="sftp_overwrite_unverified_dir_message_multi">有 %1$d 项目标内容无法读取；继续将合并文件夹、覆盖其中同名文件，且不做内容核验。</string>
     <string name="sftp_overwrite_message_multi">有 %1$d 项同名目标已存在，继续将覆盖它们。</string>
     <string name="sftp_overwrite_dir_message">%1$s 已存在（含文件夹），继续将覆盖顶层同名文件，并合并文件夹、覆盖其中的同名文件。</string>
     <string name="sftp_overwrite_dir_message_multi">有 %1$d 项同名目标已存在（含文件夹），继续将覆盖顶层同名文件，并合并文件夹、覆盖其中的同名文件。</string>
@@ -566,6 +568,7 @@
     <string name="editor_conflict_title">文件已被修改</string>
     <string name="editor_conflict_message">文件在打开后已被其他程序修改，是否覆盖？</string>
     <string name="editor_conflict_unverified_message">上次保存已提交，但无法确认文件当前状态。重新加载可核对内容，或选择覆盖。</string>
+    <string name="editor_conflict_unknown_message">上次保存结果未知，文件可能已写入。重新加载可核对内容，或选择覆盖。</string>
     <string name="editor_reload">重新加载</string>
     <string name="editor_overwrite">覆盖</string>
     <string name="license_third_party">第三方组件：Sora Editor（LGPL-2.1，https://github.com/Rosemoe/sora-editor）；语法高亮语法文件来自 Sora Editor 示例与 VS Code（MIT）；JSch、Bouncy Castle、Termux terminal-emulator 等仍从其各自许可证。</string>
