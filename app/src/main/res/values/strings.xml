@@ -406,17 +406,11 @@
     <string name="background_session_running">%1$s@%2$s 正在后台运行</string>
     <string name="disconnect">断开</string>
     <string name="background_ssh_sessions">SSH 后台会话</string>
-    <string name="ssh_preparing_connection">准备连接 %1$s:%2$d</string>
     <string name="ssh_missing_private_key">没有私钥：请填写 private key</string>
     <string name="ssh_missing_password">没有密码：请确认同步备份包含凭据，或在 Android 端手动添加密码服务器</string>
-    <string name="ssh_creating_session">创建 SSH session</string>
-    <string name="ssh_connecting_socket">连接 socket 并认证</string>
     <string name="ssh_connection_cancelled">连接已取消</string>
     <string name="ssh_authentication_error">SSH 认证失败：%1$s</string>
     <string name="ssh_connection_error">SSH 连接失败：%1$s</string>
-    <string name="ssh_opening_shell">认证成功，打开 shell</string>
-    <string name="ssh_connecting_channel">连接 shell channel</string>
-    <string name="ssh_waiting_output">连接成功，等待远端输出</string>
     <string name="ssh_not_connected">SSH 尚未连接</string>
     <string name="ssh_disconnected">连接已断开</string>
     <string name="error_unknown">未知错误</string>

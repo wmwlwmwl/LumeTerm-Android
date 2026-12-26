@@ -1,6 +1,7 @@
 package com.wmwlwmwl.lumeterm
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,12 +13,17 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -40,7 +46,11 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -603,6 +613,45 @@ fun LuminDot(color: Color = LuminColors.Accent, size: Dp = 8.dp) {
 }
 
 @Composable
+fun LuminFolderIcon(open: Boolean, tint: Color = LuminColors.Accent, modifier: Modifier = Modifier) {
+    Canvas(modifier.size(18.dp)) {
+        val w = size.width
+        val h = size.height
+        val tab = Path().apply {
+            moveTo(w * 0.08f, h * 0.20f)
+            lineTo(w * 0.40f, h * 0.20f)
+            lineTo(w * 0.50f, h * 0.32f)
+            lineTo(w * 0.08f, h * 0.32f)
+            close()
+        }
+        val backTint = if (open) tint.copy(alpha = 0.55f) else tint
+        drawPath(tab, backTint)
+        drawRoundRect(
+            color = backTint,
+            topLeft = Offset(w * 0.08f, h * 0.30f),
+            size = Size(w * 0.84f, h * 0.56f),
+            cornerRadius = CornerRadius(w * 0.10f),
+        )
+        if (open) {
+            val front = Path().apply {
+                moveTo(w * 0.14f, h * 0.42f)
+                lineTo(w * 0.86f, h * 0.42f)
+                lineTo(w * 0.96f, h * 0.86f)
+                lineTo(w * 0.24f, h * 0.86f)
+                close()
+            }
+            drawPath(front, tint)
+        }
+    }
+}
+
+@Composable
+fun Modifier.luminPagePadding(horizontal: Dp = 16.dp, top: Dp = 12.dp): Modifier = this
+    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+    .padding(horizontal = horizontal)
+    .padding(top = top)
+
+@Composable
 fun LuminPage(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
@@ -611,7 +660,7 @@ fun LuminPage(
         modifier
             .fillMaxWidth()
             .background(LuminColors.SurfaceBase)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .luminPagePadding(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
         content = content,
     )

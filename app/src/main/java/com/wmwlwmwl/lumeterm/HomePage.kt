@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -82,9 +81,9 @@ fun HomePage(
     // 分组身份就是连接原始 group 字段（空串=未分组），仅显示时替换成“未分组”文案
     val ungroupedLabel = stringResource(R.string.ungrouped)
     LazyColumn(
-        Modifier.fillMaxSize().background(LuminColors.SurfaceBase).navigationBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp),
+        Modifier.fillMaxSize().background(LuminColors.SurfaceBase).luminPagePadding(),
         state = homeLazyListState,
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item {
             LuminPageHeader(
@@ -169,7 +168,7 @@ fun HomePage(
                         border = BorderStroke(1.dp, LuminColors.BorderSubtle),
                         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                     ) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -183,7 +182,7 @@ fun HomePage(
                                     },
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(if (collapsed) "▸" else "▾", color = LuminColors.Accent)
+                                LuminFolderIcon(open = !collapsed)
                                 Spacer(Modifier.size(10.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(groupName.ifEmpty { ungroupedLabel }, style = MaterialTheme.typography.titleMedium, color = LuminColors.TextPrimary)
@@ -223,7 +222,6 @@ fun HomePage(
                 }
             }
         }
-        item { Spacer(Modifier.height(8.dp)) }
     }
 }
 
@@ -341,6 +339,12 @@ private fun resolveServerDragMove(
         }
     }
 }
+
+internal fun connectionMatchesSearch(conn: Connection, query: String): Boolean =
+    conn.name.contains(query, ignoreCase = true) ||
+        conn.host.contains(query, ignoreCase = true) ||
+        conn.username.contains(query, ignoreCase = true) ||
+        conn.group.contains(query, ignoreCase = true)
 
 internal fun homeSearchHasNoResults(searchQuery: String, totalConnections: Int, visibleGroups: Int): Boolean =
     searchQuery.isNotBlank() && totalConnections > 0 && visibleGroups == 0

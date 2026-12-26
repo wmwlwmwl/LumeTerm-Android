@@ -405,17 +405,11 @@ Local data is unaffected.</string>
     <string name="background_session_running">%1$s@%2$s is running in the background</string>
     <string name="disconnect">Disconnect</string>
     <string name="background_ssh_sessions">Background SSH sessions</string>
-    <string name="ssh_preparing_connection">Preparing connection to %1$s:%2$d</string>
     <string name="ssh_missing_private_key">No private key. Enter a private key.</string>
     <string name="ssh_missing_password">No password. Make sure the synced backup includes credentials, or add the password manually on Android.</string>
-    <string name="ssh_creating_session">Creating SSH session</string>
-    <string name="ssh_connecting_socket">Connecting socket and authenticating</string>
     <string name="ssh_connection_cancelled">Connection cancelled</string>
     <string name="ssh_authentication_error">SSH authentication failed: %1$s</string>
     <string name="ssh_connection_error">SSH connection failed: %1$s</string>
-    <string name="ssh_opening_shell">Authenticated; opening shell</string>
-    <string name="ssh_connecting_channel">Connecting shell channel</string>
-    <string name="ssh_waiting_output">Connected; waiting for remote output</string>
     <string name="ssh_not_connected">SSH is not connected</string>
     <string name="ssh_disconnected">Connection disconnected</string>
     <string name="error_unknown">Unknown error</string>

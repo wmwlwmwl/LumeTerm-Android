@@ -81,25 +81,27 @@ fun CompactConnectionRow(
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             // 拖拽手柄独立于整行点击区域，长按拖动排序，不会误触发连接/菜单
-            Text(
-                "⋮⋮",
-                color = LuminColors.TextMuted,
-                style = MaterialTheme.typography.bodySmall,
-                textAlign = TextAlign.Center,
+            Box(
                 modifier = dragHandleModifier
                     .defaultMinSize(minWidth = 40.dp, minHeight = 48.dp)
                     .semantics { contentDescription = reorderLabel }
-                    .padding(start = 8.dp, top = 10.dp, bottom = 10.dp),
-            )
+                    .padding(start = 8.dp, top = 6.dp, bottom = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "⋮⋮",
+                    color = LuminColors.TextMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center,
+                )
+            }
             Row(
                 Modifier
                     .weight(1f)
                     .combinedClickable(onClick = onConnect, onLongClick = { showMenu = true })
-                    .padding(start = 6.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+                    .padding(start = 6.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                LuminDot(LuminColors.Accent)
-                Spacer(Modifier.size(10.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(conn.name.ifBlank { conn.host }, style = MaterialTheme.typography.titleMedium, color = LuminColors.TextPrimary)
                     Text(

@@ -9,12 +9,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -24,7 +29,7 @@ import androidx.compose.ui.unit.dp
 @Composable
 fun ConnectStatusBar(connecting: Boolean, conn: Connection, connectDetails: List<String>, onCancel: (() -> Unit)? = null) {
     if (!connecting) return
-    Box(modifier = Modifier.fillMaxSize().background(LuminColors.TerminalBg.copy(alpha = 0.94f))) {
+    Box(modifier = Modifier.fillMaxSize().background(LuminColors.TerminalBg)) {
         Column(
             modifier = Modifier.align(Alignment.Center),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -35,7 +40,7 @@ fun ConnectStatusBar(connecting: Boolean, conn: Connection, connectDetails: List
             Spacer(Modifier.height(16.dp))
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 CircularProgressIndicator(modifier = Modifier.size(18.dp), color = LuminColors.TerminalCursor, strokeWidth = 2.dp)
-                Text("${conn.username}@${conn.host}:${conn.port}", color = LuminColors.TerminalTextMuted)
+                Text("${conn.username}@${conn.host}:${conn.port}", color = LuminColors.TerminalText)
             }
             if (onCancel != null) {
                 Spacer(Modifier.height(20.dp))
@@ -44,22 +49,34 @@ fun ConnectStatusBar(connecting: Boolean, conn: Connection, connectDetails: List
                 }
             }
         }
+        val logScrollState = rememberScrollState()
+        LaunchedEffect(connectDetails.size) {
+            withFrameNanos { }
+            logScrollState.scrollTo(logScrollState.maxValue)
+        }
         Column(
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .fillMaxWidth()
-                .background(LuminColors.TerminalBar.copy(alpha = 0.92f))
+                .background(LuminColors.TerminalBg)
                 .padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            connectDetails.takeLast(4).forEach { detail ->
-                Text(
-                    detail,
-                    color = LuminColors.TerminalTextMuted,
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 240.dp)
+                    .verticalScroll(logScrollState),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                connectDetails.forEach { detail ->
+                    Text(
+                        detail,
+                        color = LuminColors.TerminalText,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }

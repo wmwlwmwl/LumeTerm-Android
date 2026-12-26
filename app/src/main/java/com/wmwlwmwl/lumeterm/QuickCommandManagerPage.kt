@@ -11,15 +11,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -83,6 +79,24 @@ data class QuickCommandVisibleNode(val node: QuickCommandNode, val depth: Int) {
 fun visibleQuickCommandNodes(nodes: List<QuickCommandNode>, collapsedFolders: List<String>, depth: Int = 0): List<QuickCommandVisibleNode> = nodes.flatMap { node ->
     val current = listOf(QuickCommandVisibleNode(node, depth))
     if (node is QuickCommandNode.Folder && !collapsedFolders.contains(node.path)) current + visibleQuickCommandNodes(node.children, collapsedFolders, depth + 1) else current
+}
+
+fun quickCommandSearchNodes(nodes: List<QuickCommandNode>, query: String, depth: Int = 0): List<QuickCommandVisibleNode> = nodes.flatMap { node ->
+    when (node) {
+        is QuickCommandNode.Folder -> {
+            val folderMatches = node.name.contains(query, ignoreCase = true) || node.path.contains(query, ignoreCase = true)
+            val childMatches = quickCommandSearchNodes(node.children, query, depth + 1)
+            when {
+                folderMatches -> listOf(QuickCommandVisibleNode(node, depth)) + visibleQuickCommandNodes(node.children, emptyList(), depth + 1)
+                childMatches.isNotEmpty() -> listOf(QuickCommandVisibleNode(node, depth)) + childMatches
+                else -> emptyList()
+            }
+        }
+        is QuickCommandNode.Command -> if (
+            node.item.name.contains(query, ignoreCase = true) ||
+                node.item.command.contains(query, ignoreCase = true)
+        ) listOf(QuickCommandVisibleNode(node, depth)) else emptyList()
+    }
 }
 
 fun quickCommandSiblingDropIndex(nodes: List<QuickCommandVisibleNode>, key: String?): Int? {
@@ -282,10 +296,7 @@ fun QuickCommandManagerPage(quickCommandsRaw: String, onBack: () -> Unit, onSave
         }
     }
     var searchQuery by remember { mutableStateOf("") }
-    val displayedNodes = if (searchQuery.isBlank()) displayNodeList else visibleQuickCommandNodes(tree, emptyList()).filter { vn ->
-        vn.node is QuickCommandNode.Command &&
-            (vn.node.item.name.contains(searchQuery, ignoreCase = true) || vn.node.item.command.contains(searchQuery, ignoreCase = true))
-    }
+    val displayedNodes = if (searchQuery.isBlank()) displayNodeList else quickCommandSearchNodes(tree, searchQuery)
     val lazyListState = rememberLazyListState()
     var dragStartKey by remember { mutableStateOf<String?>(null) }
     var dragStartPath by remember { mutableStateOf<List<Int>?>(null) }
@@ -398,11 +409,14 @@ fun QuickCommandManagerPage(quickCommandsRaw: String, onBack: () -> Unit, onSave
                             },
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                if (collapsed) "▸ ${node.name}" else "▾ ${node.name}",
-                                color = LuminColors.Accent,
+                            Row(
                                 modifier = Modifier.weight(1f),
-                            )
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                LuminFolderIcon(open = !collapsed)
+                                Spacer(Modifier.width(8.dp))
+                                Text(node.name, color = LuminColors.Accent)
+                            }
                             Box {
                                 LuminSecondaryButton(
                                     onClick = { folderMenuPath = node.indexPath },
@@ -436,7 +450,7 @@ fun QuickCommandManagerPage(quickCommandsRaw: String, onBack: () -> Unit, onSave
 
     if (editingNode != null || addingCommandParent != null) {
         val isAdd = addingCommandParent != null
-        LazyColumn(Modifier.fillMaxSize().background(LuminColors.SurfaceBase).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)).padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        LazyColumn(Modifier.fillMaxSize().background(LuminColors.SurfaceBase).luminPagePadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 LuminPageHeader(
                     title = if (isAdd) stringResource(R.string.new_quick_command) else stringResource(R.string.edit_quick_command),
@@ -480,7 +494,7 @@ fun QuickCommandManagerPage(quickCommandsRaw: String, onBack: () -> Unit, onSave
 
     if (editingFolder != null || addingFolderParent != null) {
         val isAdd = addingFolderParent != null
-        LazyColumn(Modifier.fillMaxSize().background(LuminColors.SurfaceBase).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)).padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        LazyColumn(Modifier.fillMaxSize().background(LuminColors.SurfaceBase).luminPagePadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 LuminPageHeader(
                     title = if (isAdd) stringResource(R.string.new_folder) else stringResource(R.string.edit_folder),
@@ -509,7 +523,7 @@ fun QuickCommandManagerPage(quickCommandsRaw: String, onBack: () -> Unit, onSave
         return
     }
 
-    LazyColumn(Modifier.fillMaxSize().background(LuminColors.SurfaceBase).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)).padding(horizontal = 16.dp, vertical = 12.dp), state = lazyListState, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    LazyColumn(Modifier.fillMaxSize().background(LuminColors.SurfaceBase).luminPagePadding(), state = lazyListState, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             LuminPageHeader(
                 title = stringResource(R.string.quick_command_management),

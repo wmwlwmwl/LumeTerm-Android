@@ -123,6 +123,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     var restoredBackgroundSessionId by remember(conn.id) { mutableStateOf<String?>(null) }
     var connecting by remember { mutableStateOf(false) }
     var closingPage by remember { mutableStateOf(false) }
+    var connectionPromptOpen by remember { mutableStateOf(false) }
     var lastReconnectAtMs by remember(conn.id) { mutableStateOf(0L) }
     val context = LocalContext.current
     // applicationContext：后台会话/断开文案不钉住 Activity
@@ -152,8 +153,10 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     }
 
     var showShortcutBar by remember { mutableStateOf(true) }
-    // 粘滞 CTRL：亮起时下一个字符转控制符，发完自动灭（对齐 Termux）
+    // 粘滞 CTRL/ALT：亮起时下一个字符转控制符或加 ESC 前缀，发完自动灭（对齐 Termux）
     var ctrlMode by remember { mutableStateOf(false) }
+    var altMode by remember { mutableStateOf(false) }
+    var fnMode by remember { mutableStateOf(false) }
     var pendingColumns by remember { mutableStateOf(0) }
     var pendingRows by remember { mutableStateOf(0) }
     var lastLoggedLocalCols by remember { mutableStateOf(0) }
@@ -246,6 +249,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     }
     BackHandler(enabled = true) { confirmExit() }
     val showAuthFailedPrompt = {
+        connectionPromptOpen = true
         val input = EditText(context).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setSingleLine(true)
@@ -276,6 +280,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         val cancelAuth = {
             if (!handled) {
                 handled = true
+                connectionPromptOpen = false
                 shell?.close()
                 shell = null
                 shellReady = false
@@ -301,6 +306,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                     Toast.makeText(context, context.getString(R.string.enter_password), Toast.LENGTH_SHORT).show()
                 } else {
                     handled = true
+                    connectionPromptOpen = false
                     sshConn = conn.copy(password = password, authMethod = "password")
                     pendingRememberPassword = rememberPassword.isChecked
                     shell = null
@@ -329,10 +335,12 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     )
 
     val showConnectionFailedPrompt = { errorText: String ->
+        connectionPromptOpen = true
         var handled = false
         val closePage = {
             if (!handled) {
                 handled = true
+                connectionPromptOpen = false
                 shell?.close()
                 shell = null
                 shellReady = false
@@ -347,6 +355,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                 .setNegativeButton(context.getString(R.string.no)) { _, _ -> closePage() }
                 .setPositiveButton(context.getString(R.string.yes)) { _, _ ->
                     handled = true
+                    connectionPromptOpen = false
                     shell = null
                     shellReady = false
                     connecting = false
@@ -457,11 +466,16 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     }
     /** 粘滞 CTRL 亮时把字符转成控制符并复位；转不了的（回车/退格/方向键序列）原样发。 */
     val safeSend: (String) -> Unit = { text ->
-        if (ctrlMode) {
-            ctrlMode = false
-            sendToShell(ctrlKeyPayload(text) ?: text)
-        } else {
-            sendToShell(text)
+        when {
+            ctrlMode -> {
+                ctrlMode = false
+                sendToShell(ctrlKeyPayload(text) ?: text)
+            }
+            altMode -> {
+                altMode = false
+                sendToShell(if (text.length == 1 && text[0] >= ' ') "\u001B$text" else text)
+            }
+            else -> sendToShell(text)
         }
     }
     val sendPromptCommand = {
@@ -590,7 +604,10 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                 // SnapshotStateList 只能在主线程改；页面已 dispose 时绝不再写
                 if (pageAlive.get() && !closingPage) {
                     scope.launch(Dispatchers.Main.immediate) {
-                        if (pageAlive.get() && !closingPage) connectDetails.add(detail)
+                        if (pageAlive.get() && !closingPage) {
+                            while (connectDetails.size >= 200) connectDetails.removeAt(0)
+                            connectDetails.add(detail)
+                        }
                     }
                 }
             },
@@ -819,19 +836,29 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                         }
                     },
             )
-            ConnectStatusBar(connecting, conn, connectDetails, onCancel = { closeConnectionPage() })
+            ConnectStatusBar(connecting || connectionPromptOpen || !shellReady, conn, connectDetails, onCancel = { closeConnectionPage() })
         }
-        if (!connecting) {
+        if (shellReady && !connectionPromptOpen) {
             TerminalToolbar(
                 showShortcutBar = showShortcutBar,
                 showInputBar = showInputBar,
                 command = command,
                 ctrlMode = ctrlMode,
+                altMode = altMode,
+                fnMode = fnMode,
                 onCommandChange = { command = it },
                 onSendPrompt = { sendPromptCommand() },
-                // 快捷键自带控制符/转义序列，不经粘滞 CTRL（避免 CTRL 被白吃）
+                // 快捷键自带控制符/转义序列，不经粘滞 CTRL/ALT（避免被白吃）
                 onShortcut = { key -> sendToShell(key) },
-                onToggleCtrlMode = { ctrlMode = !ctrlMode },
+                onToggleCtrlMode = {
+                    ctrlMode = !ctrlMode
+                    if (ctrlMode) altMode = false
+                },
+                onToggleAltMode = {
+                    altMode = !altMode
+                    if (altMode) ctrlMode = false
+                },
+                onToggleFnMode = { fnMode = !fnMode },
                 onToggleInputBar = { val next = !showInputBar; showInputBar = next; store.saveShowInputBar(next) },
                 onOpenQuickCommands = { openQuickCommands() },
                 onOpenFileManager = onOpenFileManager,
