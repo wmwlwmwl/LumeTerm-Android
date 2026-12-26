@@ -1665,8 +1665,6 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             text = when {
                 prompt.unverifiedCount > 0 && prompt.hasDir && prompt.count > 1 ->
                     stringResource(R.string.sftp_overwrite_unverified_dir_message_multi, prompt.unverifiedCount)
-                prompt.unverifiedCount > 0 && prompt.hasDir ->
-                    stringResource(R.string.sftp_overwrite_unverified_dir_message, prompt.name)
                 prompt.unverifiedCount > 0 && prompt.count > 1 ->
                     stringResource(R.string.sftp_overwrite_unverified_message_multi, prompt.unverifiedCount)
                 prompt.unverifiedCount > 0 ->

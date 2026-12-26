@@ -459,7 +459,7 @@ class SftpRemote(
             val targetGid = gid
             val changeUid = targetUid != null && targetUid != originalUid
             val changeGid = targetGid != null && targetGid != originalGid
-            val changeMode = mode != originalMode
+            val changeMode = (mode and 0x1FF) != (originalMode and 0x1FF)
             expectedUid = if (changeUid) targetUid ?: originalUid else originalUid
             expectedGid = if (changeGid) targetGid ?: originalGid else originalGid
             expectedMode = if (changeMode) mode else originalMode
@@ -766,7 +766,11 @@ class SftpRemote(
             val cleaned = cleanupStaging(ch, dir, temp)
             val stagingId = stagingCommitId
             if (cleaned) {
-                stagingId?.let { removePendingCommit(it) }
+                stagingId?.let {
+                    if (!removePendingCommit(it) && !removePendingCommit(it)) {
+                        onWarning(text(R.string.sftp_commit_record_clear_failed))
+                    }
+                }
             } else {
                 stagingId?.let { LocalStore.clearPendingCommitActive(it) }
                 onWarning("已上传，但暂存文件未能删除，请手动清理：$temp（目录：$dir）")
@@ -783,12 +787,21 @@ class SftpRemote(
                 val cleaned = cleanupStaging(ch, dir, temp)
                 val stagingId = stagingCommitId
                 if (stagingId != null) {
-                    if (cleaned) removePendingCommit(stagingId) else LocalStore.clearPendingCommitActive(stagingId)
+                    if (cleaned) {
+                        if (!removePendingCommit(stagingId) && !removePendingCommit(stagingId)) {
+                            onWarning(text(R.string.sftp_commit_record_clear_failed))
+                        }
+                    } else {
+                        LocalStore.clearPendingCommitActive(stagingId)
+                    }
                 }
                 if (!cleaned) leftover = "暂存文件未能清理，请核对：$temp（目录：$dir）"
             }
             // 提交已发出后即使收到取消请求，也必须把结果（成功/未知/失败）交给调用方，不能改抛取消
-            if (cancelled() && !commitAttempted) throw CancellationException("cancelled")
+            if (cancelled() && !commitAttempted) {
+                if (leftover != null) onWarning(leftover)
+                throw CancellationException("cancelled")
+            }
             if (leftover != null && e is IOException) throw IOException("${e.message}；$leftover", e)
             throw e
         }

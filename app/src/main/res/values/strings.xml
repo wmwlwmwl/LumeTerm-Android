@@ -469,8 +469,7 @@
     <string name="sftp_overwrite_message">%1$s 已存在，继续将覆盖同名文件。</string>
     <string name="sftp_overwrite_unverified_message">无法读取 %1$s 的现有内容，继续将覆盖且不做内容核验。</string>
     <string name="sftp_overwrite_unverified_message_multi">有 %1$d 项目标内容无法读取，继续将覆盖且不做内容核验。</string>
-    <string name="sftp_overwrite_unverified_dir_message">无法读取 %1$s 的现有内容；继续将合并文件夹、覆盖其中同名文件，且不做内容核验。</string>
-    <string name="sftp_overwrite_unverified_dir_message_multi">有 %1$d 项目标内容无法读取；继续将合并文件夹、覆盖其中同名文件，且不做内容核验。</string>
+    <string name="sftp_overwrite_unverified_dir_message_multi">有 %1$d 项目标内容无法读取；继续将覆盖顶层同名文件、合并文件夹并覆盖其中同名文件，且不做内容核验。</string>
     <string name="sftp_overwrite_message_multi">有 %1$d 项同名目标已存在，继续将覆盖它们。</string>
     <string name="sftp_overwrite_dir_message">%1$s 已存在（含文件夹），继续将覆盖顶层同名文件，并合并文件夹、覆盖其中的同名文件。</string>
     <string name="sftp_overwrite_dir_message_multi">有 %1$d 项同名目标已存在（含文件夹），继续将覆盖顶层同名文件，并合并文件夹、覆盖其中的同名文件。</string>

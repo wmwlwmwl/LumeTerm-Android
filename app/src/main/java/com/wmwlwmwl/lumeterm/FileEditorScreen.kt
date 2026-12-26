@@ -274,7 +274,12 @@ internal fun FileEditorScreen(
                         onSaved()
                         // 结果已交付页面后再清除待确认记录；页面已销毁则保留记录供下次核对
                         val recordCleared = if (remoteCommitId != null) {
-                            if (scope.isActive) remote?.acknowledgeCommit(remoteCommitId) ?: true else false
+                            if (scope.isActive) {
+                                remote?.acknowledgeCommit(remoteCommitId) ?: true
+                            } else {
+                                LocalStore.clearPendingCommitActive(remoteCommitId)
+                                false
+                            }
                         } else {
                             true
                         }

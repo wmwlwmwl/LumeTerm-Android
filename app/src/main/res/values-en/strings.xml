@@ -467,9 +467,8 @@ Local data is unaffected.</string>
     <string name="sftp_overwrite_title">Target already exists</string>
     <string name="sftp_overwrite_message">%1$s already exists. Continuing will overwrite files with the same name.</string>
     <string name="sftp_overwrite_unverified_message">The existing content of %1$s cannot be read. Continuing will overwrite it without content verification.</string>
-    <string name="sftp_overwrite_unverified_message_multi">The existing content of %1$d targets cannot be read. Continuing will overwrite them without content verification.</string>
-    <string name="sftp_overwrite_unverified_dir_message">The existing content of %1$s cannot be read. Continuing will merge folders, overwrite files with the same name inside, and skip content verification.</string>
-    <string name="sftp_overwrite_unverified_dir_message_multi">The existing content of %1$d targets cannot be read. Continuing will merge folders, overwrite files with the same name inside, and skip content verification.</string>
+    <string name="sftp_overwrite_unverified_message_multi">The existing content of %1$d target(s) cannot be read. Continuing will overwrite them without content verification.</string>
+    <string name="sftp_overwrite_unverified_dir_message_multi">The existing content of %1$d target(s) cannot be read. Continuing will overwrite top-level files with the same name, merge folders, overwrite files with the same name inside, and skip content verification.</string>
     <string name="sftp_overwrite_message_multi">%1$d targets already exist. Continuing will overwrite them.</string>
     <string name="sftp_overwrite_dir_message">%1$s already exists (including folders). Continuing will overwrite top-level files with the same name and merge folders, overwriting files with the same name inside.</string>
     <string name="sftp_overwrite_dir_message_multi">%1$d targets already exist (including folders). Continuing will overwrite top-level files with the same name and merge folders, overwriting files with the same name inside.</string>
