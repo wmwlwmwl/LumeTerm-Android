@@ -474,7 +474,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 }
             } else {
                 val expected = if (allowOverwrite) {
-                    r.targetState(target, cancelled = { progress.cancelled.get() })
+                    r.targetState(target, cancelled = { progress.cancelled.get() }, bestEffortHash = true)
                 } else {
                     null
                 }
@@ -727,7 +727,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     if (stat.isLink || stat.isDir) {
                         null
                     } else {
-                        r.targetState(path, cancelled = { !scope.isActive })?.let { path to it }
+                        r.targetState(path, cancelled = { !scope.isActive }, bestEffortHash = true)?.let { path to it }
                     }
                 }.toMap()
                 existing to states
@@ -938,6 +938,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
 
     fun requestChmod(target: FileActionTarget) {
         if (target.pane != Pane.Remote) return
+        if (target.isDir) {
+            message = context.getString(R.string.sftp_chmod_dir_unsupported)
+            return
+        }
         scope.launch {
             val names = if (target.uid != null && target.gid != null) {
                 runCatching { remote?.ownerNames(target.uid, target.gid) }.getOrNull()
@@ -1030,7 +1034,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                                 LocalFileTree.createFile(dir, trimmed)
                             }
                         }
-                        loadLocal(localDir)
+                        if (localPath == localDir) loadLocal(localDir)
                     }
                     Pane.Remote -> {
                         val r = remote ?: return@launch
@@ -1040,7 +1044,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         } else {
                             r.createFile(joinRemotePath(remoteDir, child))
                         }
-                        if (connected) loadRemote(remoteDir)
+                        if (connected && remotePath == remoteDir) loadRemote(remoteDir)
                     }
                 }
             } catch (e: Exception) {
@@ -1244,7 +1248,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                                     onDownload = { requestDownload(target) },
                                     onEdit = { requestEdit(target) },
                                     onRename = { requestRename(target) },
-                                    onChmod = { requestChmod(target) },
+                                    onChmod = if (entry.isDir) null else { { requestChmod(target) } },
+                                    chmodUnsupported = entry.isDir,
                                     onDelete = { requestDelete(target) },
                                 )
                             }
@@ -1681,6 +1686,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         val otherHostKeyLabel = stringResource(R.string.sftp_pending_commit_other_hostkey)
         val renameFormat = stringResource(R.string.sftp_pending_commit_rename)
         val placeholderFormat = stringResource(R.string.sftp_pending_commit_placeholder)
+        val pinFormat = stringResource(R.string.sftp_pending_commit_pin)
         val body = targets.joinToString("\n") { item ->
             val sideLabel = if (item.commit.side == PENDING_SIDE_LOCAL) localLabel else remoteLabel
             val label = if (item.otherHostKey) "$otherHostKeyLabel / $sideLabel" else sideLabel
@@ -1692,6 +1698,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     item.commit.tempPath,
                 )
                 item.commit.note == PENDING_NOTE_PLACEHOLDER -> String.format(placeholderFormat, item.commit.target)
+                item.commit.note == PENDING_NOTE_PIN -> String.format(pinFormat, item.commit.target)
                 else -> item.commit.target
             }
             "$label：$detail"
@@ -1699,6 +1706,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         val messageText = when {
             targets.all { it.commit.note == PENDING_NOTE_PLACEHOLDER } ->
                 stringResource(R.string.sftp_pending_commit_message_placeholder, body)
+            targets.all { it.commit.note == PENDING_NOTE_PIN } ->
+                stringResource(R.string.sftp_pending_commit_message_pin, body)
             targets.all { it.commit.oldPath.isNotEmpty() } ->
                 stringResource(R.string.sftp_pending_commit_message_rename, body)
             else -> stringResource(R.string.sftp_pending_commit_message, body)
@@ -1883,6 +1892,7 @@ private fun EntryRow(
     onEdit: () -> Unit,
     onRename: () -> Unit,
     onChmod: (() -> Unit)? = null,
+    chmodUnsupported: Boolean = false,
     onDelete: () -> Unit,
 ) {
     val swipeSelect by rememberUpdatedState(onSwipeSelect)
@@ -2013,6 +2023,13 @@ private fun EntryRow(
                         action()
                         onDismissMenu()
                     },
+                )
+            }
+            if (chmodUnsupported) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.sftp_chmod_dir_unsupported)) },
+                    onClick = {},
+                    enabled = false,
                 )
             }
             DropdownMenuItem(

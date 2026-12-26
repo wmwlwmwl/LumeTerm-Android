@@ -56,6 +56,7 @@ const val PENDING_SIDE_REMOTE = "remote"
 const val PENDING_SIDE_LOCAL = "local"
 const val PENDING_LOCAL_IDENTITY = "local"
 const val PENDING_NOTE_PLACEHOLDER = "placeholder"
+const val PENDING_NOTE_PIN = "pin"
 
 data class PendingCommit(
     val id: String,

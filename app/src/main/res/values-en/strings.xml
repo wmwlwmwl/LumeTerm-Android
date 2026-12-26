@@ -480,6 +480,8 @@ Local data is unaffected.</string>
     <string name="sftp_pending_commit_message_placeholder">The previous folder rename was rejected. These empty placeholder folders may remain; verify and delete them manually: %1$s</string>
     <string name="sftp_pending_commit_rename">Rename %1$s → %2$s (temporary name: %3$s)</string>
     <string name="sftp_pending_commit_placeholder">Folder rename was rejected; an empty placeholder folder may remain. Verify and delete it manually: %1$s</string>
+    <string name="sftp_pending_commit_message_pin">The previous permission change did not finish. These temporary files may remain; verify and delete them manually: %1$s</string>
+    <string name="sftp_pending_commit_pin">Temporary permission-change files may remain; verify and delete manually: %1$s</string>
     <string name="sftp_pending_commit_ack">Got it</string>
     <string name="sftp_pending_commit_local">This device</string>
     <string name="sftp_pending_commit_remote">SFTP host</string>
@@ -529,6 +531,7 @@ Local data is unaffected.</string>
     <string name="sftp_chmod_invalid_owner">Owner and group must be numeric UID/GID</string>
     <string name="sftp_chmod_done">Permissions updated: %1$s</string>
     <string name="sftp_chmod_symlink">Cannot change permissions of a symbolic link</string>
+    <string name="sftp_chmod_dir_unsupported">Changing folder permissions is not supported yet</string>
     <string name="editor_save">Save</string>
     <string name="editor_saving">Saving…</string>
     <string name="editor_reloading">Reloading, please wait</string>

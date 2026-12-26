@@ -481,6 +481,8 @@
     <string name="sftp_pending_commit_message_placeholder">上次目录重命名被拒绝，以下空占位目录可能仍存在，请核对并手动删除：%1$s</string>
     <string name="sftp_pending_commit_rename">重命名 %1$s → %2$s（临时名称：%3$s）</string>
     <string name="sftp_pending_commit_placeholder">目录重命名被拒绝，空占位目录可能仍存在，请核对并手动删除：%1$s</string>
+    <string name="sftp_pending_commit_message_pin">上次权限修改未完成，以下临时文件可能仍存在，请核对并手动删除：%1$s</string>
+    <string name="sftp_pending_commit_pin">权限修改临时文件可能仍存在，请核对并手动删除：%1$s</string>
     <string name="sftp_pending_commit_ack">知道了</string>
     <string name="sftp_pending_commit_local">本机</string>
     <string name="sftp_pending_commit_remote">SFTP 主机</string>
@@ -530,6 +532,7 @@
     <string name="sftp_chmod_invalid_owner">属主和属组需为数字 UID/GID</string>
     <string name="sftp_chmod_done">已修改权限：%1$s</string>
     <string name="sftp_chmod_symlink">不支持修改符号链接权限</string>
+    <string name="sftp_chmod_dir_unsupported">暂不支持修改文件夹权限</string>
     <string name="editor_save">保存</string>
     <string name="editor_saving">保存中…</string>
     <string name="editor_reloading">正在重新加载，请稍候</string>

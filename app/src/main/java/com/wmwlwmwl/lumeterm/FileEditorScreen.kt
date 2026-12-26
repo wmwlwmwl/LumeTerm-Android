@@ -12,11 +12,14 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -203,80 +206,82 @@ internal fun FileEditorScreen(
                 var newRemoteState: RemoteTargetState? = null
                 val expectedLocal = if (force) null else localState
                 val expectedRemote = if (force) null else remoteState
-                // 冲突检查与写入放在同一 IO 块，缩小检查后被外部修改的窗口；写入不可取消，避免半截文件
-                withContext(NonCancellable + Dispatchers.IO) {
-                    if (!force) {
-                        val changed = if (target.pane == Pane.Local) {
-                            val current = LocalFileTree.targetState(File(target.path), followLinks = true)
-                            current?.let { FileStamp(it.size, it.modifiedAt) } != stamp || current != expectedLocal
-                        } else {
-                            val currentState = remote?.statState(target.path)
-                            val current = currentState?.let { FileStamp(it.size, it.modifiedAt) }
-                            val sameState = currentState != null && expectedRemote != null &&
-                                currentState == expectedRemote.copy(contentHash = null) &&
-                                (expectedRemote.contentHash == null || remote?.contentHash(target.path) == expectedRemote.contentHash)
-                            current != stamp || !sameState
-                        }
-                        if (changed) {
-                            conflictDetected = true
-                            return@withContext
-                        }
-                    }
-                    if (target.pane == Pane.Local) {
-                        val file = File(target.path)
-                        writeLocalTextFile(file, bytes, expectedState = expectedLocal)
-                        // 写入已提交；回读内容与本次写入一致且读取前后文件状态一致才作为已核验基线
-                        val verified = runCatching {
-                            val (content, state) = readLocalTextFile(file)
-                            if (content.contentEquals(bytes)) state else null
-                        }.getOrNull()
-                        if (verified != null) {
-                            newStamp = FileStamp(verified.size, verified.modifiedAt)
-                            newLocalState = verified
-                        }
-                    } else {
-                        val r = remote ?: throw IOException("SFTP 未连接")
-                        remoteCommitId = r.writeBytes(target.path, bytes, force, expectedTarget = expectedRemote)
-                        // 写入已提交；回读内容与本次写入一致且前后状态一致才作为已核验基线（远程戳只有秒级精度）
-                        val verified = runCatching {
-                            val before = r.statState(target.path)
-                            val content = r.readBytes(target.path, MAX_EDIT_BYTES.toLong())
-                            val after = r.statState(target.path)
-                            if (before != null && before == after && content.contentEquals(bytes)) {
-                                after.copy(contentHash = sha256Hex(content))
+                // 写入与结果交付都放在不可取消段：页面销毁后仍完成提交、刷新父页面并确认记录
+                withContext(NonCancellable) {
+                    withContext(Dispatchers.IO) {
+                        if (!force) {
+                            val changed = if (target.pane == Pane.Local) {
+                                val current = LocalFileTree.targetState(File(target.path), followLinks = true)
+                                current?.let { FileStamp(it.size, it.modifiedAt) } != stamp || current != expectedLocal
                             } else {
-                                null
+                                val currentState = remote?.statState(target.path)
+                                val current = currentState?.let { FileStamp(it.size, it.modifiedAt) }
+                                val sameState = currentState != null && expectedRemote != null &&
+                                    currentState == expectedRemote.copy(contentHash = null) &&
+                                    (expectedRemote.contentHash == null || remote?.contentHash(target.path) == expectedRemote.contentHash)
+                                current != stamp || !sameState
                             }
-                        }.getOrNull()
-                        if (verified != null) {
-                            newStamp = FileStamp(verified.size, verified.modifiedAt)
-                            newRemoteState = verified
+                            if (changed) {
+                                conflictDetected = true
+                                return@withContext
+                            }
+                        }
+                        if (target.pane == Pane.Local) {
+                            val file = File(target.path)
+                            writeLocalTextFile(file, bytes, expectedState = expectedLocal)
+                            // 写入已提交；回读内容与本次写入一致且读取前后文件状态一致才作为已核验基线
+                            val verified = runCatching {
+                                val (content, state) = readLocalTextFile(file)
+                                if (content.contentEquals(bytes)) state else null
+                            }.getOrNull()
+                            if (verified != null) {
+                                newStamp = FileStamp(verified.size, verified.modifiedAt)
+                                newLocalState = verified
+                            }
+                        } else {
+                            val r = remote ?: throw IOException("SFTP 未连接")
+                            remoteCommitId = r.writeBytes(target.path, bytes, force, expectedTarget = expectedRemote)
+                            // 写入已提交；回读内容与本次写入一致且前后状态一致才作为已核验基线（远程戳只有秒级精度）
+                            val verified = runCatching {
+                                val before = r.statState(target.path)
+                                val content = r.readBytes(target.path, MAX_EDIT_BYTES.toLong())
+                                val after = r.statState(target.path)
+                                if (before != null && before == after && content.contentEquals(bytes)) {
+                                    after.copy(contentHash = sha256Hex(content))
+                                } else {
+                                    null
+                                }
+                            }.getOrNull()
+                            if (verified != null) {
+                                newStamp = FileStamp(verified.size, verified.modifiedAt)
+                                newRemoteState = verified
+                            }
                         }
                     }
-                }
-                if (conflictDetected) {
-                    closeAfterSave = closeAfter
-                    conflict = true
-                    return@launch
-                }
-                val committedUnverified = newStamp == null
-                stamp = newStamp
-                localState = newLocalState
-                remoteState = newRemoteState
-                stampUnverified = committedUnverified
-                onSaved()
-                // 结果已交付页面后再清除待确认记录；页面在此之前销毁则保留记录供下次核对
-                val recordCleared = remoteCommitId?.let { remote?.acknowledgeCommit(it) } ?: true
-                val stillSame = editorRef.value?.text?.toString() == text
-                if (stillSame) {
-                    dirty = false
-                    val saved = context.getString(if (committedUnverified) R.string.editor_saved_unverified else R.string.editor_saved)
-                    message = if (recordCleared) saved else "$saved；${context.getString(R.string.sftp_commit_record_clear_failed)}"
-                    if (closeAfter) onClose()
-                } else {
-                    dirty = true
-                    val saved = context.getString(R.string.editor_saved_with_new_edits)
-                    message = if (recordCleared) saved else "$saved；${context.getString(R.string.sftp_commit_record_clear_failed)}"
+                    if (conflictDetected) {
+                        closeAfterSave = closeAfter
+                        conflict = true
+                    } else {
+                        val committedUnverified = newStamp == null
+                        stamp = newStamp
+                        localState = newLocalState
+                        remoteState = newRemoteState
+                        stampUnverified = committedUnverified
+                        onSaved()
+                        // 结果已交付页面后再清除待确认记录；页面在此之前销毁则保留记录供下次核对
+                        val recordCleared = remoteCommitId?.let { remote?.acknowledgeCommit(it) } ?: true
+                        val stillSame = editorRef.value?.text?.toString() == text
+                        if (stillSame) {
+                            dirty = false
+                            val saved = context.getString(if (committedUnverified) R.string.editor_saved_unverified else R.string.editor_saved)
+                            message = if (recordCleared) saved else "$saved；${context.getString(R.string.sftp_commit_record_clear_failed)}"
+                            if (closeAfter) onClose()
+                        } else {
+                            dirty = true
+                            val saved = context.getString(R.string.editor_saved_with_new_edits)
+                            message = if (recordCleared) saved else "$saved；${context.getString(R.string.sftp_commit_record_clear_failed)}"
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -360,8 +365,10 @@ internal fun FileEditorScreen(
                     it,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(max = 120.dp)
                         .clip(LuminControlShape)
                         .background(LuminColors.SurfaceSunken)
+                        .verticalScroll(rememberScrollState())
                         .padding(8.dp),
                     style = MaterialTheme.typography.bodySmall,
                     color = LuminColors.Danger,
