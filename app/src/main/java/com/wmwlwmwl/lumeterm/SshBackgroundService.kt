@@ -66,7 +66,7 @@ class SshBackgroundService : Service() {
     private fun buildNotification(entry: BackgroundSshSessions.Entry): android.app.Notification {
         val text = localizedContext
         return NotificationCompat.Builder(this, CHANNEL_ID)
-        .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+        .setSmallIcon(R.drawable.ic_stat_lumeterm)
         .setContentTitle(entry.conn.name.ifBlank { entry.conn.host })
         .setContentText(text.getString(R.string.background_session_running, entry.conn.username, entry.conn.host))
         .setOngoing(true)

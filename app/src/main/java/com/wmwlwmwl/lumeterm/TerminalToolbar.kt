@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
@@ -36,10 +37,14 @@ fun TerminalToolbar(
     showInputBar: Boolean,
     command: String,
     ctrlMode: Boolean,
+    altMode: Boolean,
+    fnMode: Boolean,
     onCommandChange: (String) -> Unit,
     onSendPrompt: () -> Unit,
     onShortcut: (String) -> Unit,
     onToggleCtrlMode: () -> Unit,
+    onToggleAltMode: () -> Unit,
+    onToggleFnMode: () -> Unit,
     onToggleInputBar: () -> Unit,
     onOpenQuickCommands: () -> Unit,
     onOpenFileManager: () -> Unit = {},
@@ -53,23 +58,59 @@ fun TerminalToolbar(
                     .padding(horizontal = 8.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TerminalShortcut(stringResource(R.string.terminal_command), Modifier.weight(1f)) { onOpenQuickCommands() }
-                    TerminalShortcut(stringResource(R.string.sftp_files_short), Modifier.weight(1f)) { onOpenFileManager() }
-                    TerminalShortcut("ESC", Modifier.weight(1f)) { onShortcut("") }
-                    TerminalShortcut("TAB", Modifier.weight(1f)) { onShortcut("\t") }
-                    TerminalShortcut("↑", Modifier.weight(1f)) { onShortcut("[A") }
-                    TerminalShortcut("HOME", Modifier.weight(1f), fontSize = 10.sp) { onShortcut("[H") }
-                    TerminalShortcut("END", Modifier.weight(1f)) { onShortcut("[F") }
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    // 粘滞 CTRL：按下后下一个字母转控制符（nano 的 ^O/^X/^K/^W 等全部可发）
-                    TerminalShortcut("CTRL", Modifier.weight(1f), active = ctrlMode) { onToggleCtrlMode() }
-                    TerminalShortcut("CTRL+C", Modifier.weight(1f), fontSize = 10.sp) { onShortcut("") }
-                    TerminalShortcut("←", Modifier.weight(1f)) { onShortcut("[D") }
-                    TerminalShortcut("↓", Modifier.weight(1f)) { onShortcut("[B") }
-                    TerminalShortcut("→", Modifier.weight(1f)) { onShortcut("[C") }
-                    TerminalShortcut(stringResource(R.string.terminal_input), Modifier.weight(1f)) { onToggleInputBar() }
+                if (fnMode) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf(
+                            "F1" to "\u001BOP",
+                            "F2" to "\u001BOQ",
+                            "F3" to "\u001BOR",
+                            "F4" to "\u001BOS",
+                            "F5" to "\u001B[15~",
+                            "F6" to "\u001B[17~",
+                        ).forEach { (label, sequence) ->
+                            TerminalShortcut(label, Modifier.weight(1f)) { onShortcut(sequence) }
+                        }
+                        TerminalShortcut("FN", Modifier.weight(1f), active = true) { onToggleFnMode() }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf(
+                            "F7" to "\u001B[18~",
+                            "F8" to "\u001B[19~",
+                            "F9" to "\u001B[20~",
+                            "F10" to "\u001B[21~",
+                            "F11" to "\u001B[23~",
+                            "F12" to "\u001B[24~",
+                        ).forEach { (label, sequence) ->
+                            TerminalShortcut(label, Modifier.weight(1f)) { onShortcut(sequence) }
+                        }
+                        TerminalShortcut(stringResource(R.string.terminal_input), Modifier.weight(1f), active = showInputBar) { onToggleInputBar() }
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TerminalShortcut("ESC", Modifier.weight(1f)) { onShortcut("\u001B") }
+                        TerminalShortcut("/", Modifier.weight(1f)) { onShortcut("/") }
+                        TerminalShortcut("|", Modifier.weight(1f)) { onShortcut("|") }
+                        TerminalShortcut("-", Modifier.weight(1f)) { onShortcut("-") }
+                        TerminalShortcut("↑", Modifier.weight(1f)) { onShortcut("\u001B[A") }
+                        TerminalShortcut("HOME", Modifier.weight(1f)) { onShortcut("\u001B[H") }
+                        TerminalShortcut("END", Modifier.weight(1f)) { onShortcut("\u001B[F") }
+                        TerminalShortcut("PGUP", Modifier.weight(1f)) { onShortcut("\u001B[5~") }
+                        TerminalShortcut("FN", Modifier.weight(1f)) { onToggleFnMode() }
+                        TerminalShortcut(stringResource(R.string.terminal_command), Modifier.weight(1f)) { onOpenQuickCommands() }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TerminalShortcut("TAB", Modifier.weight(1f)) { onShortcut("\t") }
+                        // 粘滞 CTRL/ALT：按下后下一个字符转控制符或加 ESC 前缀
+                        TerminalShortcut("CTRL", Modifier.weight(1f), active = ctrlMode) { onToggleCtrlMode() }
+                        TerminalShortcut("ALT", Modifier.weight(1f), active = altMode) { onToggleAltMode() }
+                        TerminalShortcut("←", Modifier.weight(1f)) { onShortcut("\u001B[D") }
+                        TerminalShortcut("↓", Modifier.weight(1f)) { onShortcut("\u001B[B") }
+                        TerminalShortcut("→", Modifier.weight(1f)) { onShortcut("\u001B[C") }
+                        TerminalShortcut("PGDN", Modifier.weight(1f)) { onShortcut("\u001B[6~") }
+                        TerminalShortcut(stringResource(R.string.terminal_input), Modifier.weight(1f), active = showInputBar) { onToggleInputBar() }
+                        TerminalShortcut(stringResource(R.string.sftp_files_short), Modifier.weight(1f)) { onOpenFileManager() }
+                        TerminalShortcut("CTRL+C", Modifier.weight(1f)) { onShortcut("\u0003") }
+                    }
                 }
             }
         }
@@ -136,19 +177,19 @@ fun TerminalShortcut(
     onClick: () -> Unit,
 ) {
     val resolvedFontSize = fontSize ?: when {
-        label.length >= 6 -> 10.sp
-        label.length >= 4 -> 11.sp
-        else -> 13.sp
+        label.length >= 6 -> 7.sp
+        label.length >= 4 -> 9.sp
+        else -> 11.sp
     }
     // 字号不同的键（10sp 的 HOME / CTRL+C）不能只靠内边距摆位，否则字越小坐得越高
     Box(
         modifier = modifier
-            .heightIn(min = 40.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(if (active) LuminColors.Accent else LuminColors.TerminalKey)
             .border(1.dp, if (active) LuminColors.Accent else LuminColors.TerminalBorder, RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 10.dp),
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(

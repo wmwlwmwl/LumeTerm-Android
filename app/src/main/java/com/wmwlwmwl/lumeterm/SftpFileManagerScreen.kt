@@ -25,24 +25,27 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -59,13 +62,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,6 +97,58 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal enum class Pane { Local, Remote }
+
+internal enum class PaneLayout { Both, Local, Remote }
+
+internal fun panesForLayout(layout: PaneLayout): List<Pane> = when (layout) {
+    PaneLayout.Both -> listOf(Pane.Local, Pane.Remote)
+    PaneLayout.Local -> listOf(Pane.Local)
+    PaneLayout.Remote -> listOf(Pane.Remote)
+}
+
+private val FolderIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "LuminFolder",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(10f, 4f)
+            lineTo(4f, 4f)
+            curveTo(2.9f, 4f, 2f, 4.9f, 2f, 6f)
+            verticalLineTo(18f)
+            curveTo(2f, 19.1f, 2.9f, 20f, 4f, 20f)
+            horizontalLineTo(20f)
+            curveTo(21.1f, 20f, 22f, 19.1f, 22f, 18f)
+            verticalLineTo(8f)
+            curveTo(22f, 6.9f, 21.1f, 6f, 20f, 6f)
+            horizontalLineTo(12f)
+            lineTo(10f, 4f)
+            close()
+        }
+    }.build()
+}
+
+private val FileIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "LuminFile",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(6f, 2f)
+            lineTo(14f, 2f)
+            lineTo(20f, 8f)
+            lineTo(20f, 22f)
+            lineTo(6f, 22f)
+            close()
+        }
+    }.build()
+}
 
 private enum class NewEntryType { File, Folder }
 
@@ -193,10 +254,12 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     var retryNonce by remember(conn.id) { mutableStateOf(0) }
 
     var remotePath by remember(conn.id) { mutableStateOf("") }
+    var remoteRetryPath by remember(conn.id) { mutableStateOf<String?>(null) }
     var remoteEntries by remember(conn.id) { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     var remoteLoading by remember(conn.id) { mutableStateOf(false) }
     var remoteError by remember(conn.id) { mutableStateOf<String?>(null) }
     var selectedRemoteNames by remember(conn.id) { mutableStateOf<Set<String>>(emptySet()) }
+    var paneLayout by remember(conn.id) { mutableStateOf(PaneLayout.Both) }
 
     var hasLocalPermission by remember { mutableStateOf(hasLocalStoragePermission(context)) }
     var localRoot by remember { mutableStateOf<File?>(null) }
@@ -244,12 +307,14 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
 
     suspend fun loadRemote(path: String) {
         val r = remote ?: return
+        remoteRetryPath = path
         remoteLoading = true
         remoteError = null
         try {
             val entries = r.list(path)
             remoteEntries = entries
             remotePath = path
+            remoteRetryPath = null
             selectedRemoteNames = emptySet()
         } catch (e: CancellationException) {
             throw e
@@ -357,7 +422,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     fun refreshAll() {
         if (!connected || activeTransfer != null) return
         scope.launch {
-            loadRemote(remotePath)
+            loadRemote(remoteRetryPath ?: remotePath)
             if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localPath)
         }
     }
@@ -1086,8 +1151,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     }
                 }
             }
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .luminPagePadding(horizontal = 12.dp, top = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         LuminPageHeader(
@@ -1118,10 +1182,31 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 )
             }
         } else {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LuminChoiceChip(
+                    label = stringResource(R.string.sftp_pane_both),
+                    selected = paneLayout == PaneLayout.Both,
+                    onClick = { paneLayout = PaneLayout.Both },
+                    modifier = Modifier.weight(1f),
+                )
+                LuminChoiceChip(
+                    label = stringResource(R.string.sftp_local),
+                    selected = paneLayout == PaneLayout.Local,
+                    onClick = { paneLayout = PaneLayout.Local },
+                    modifier = Modifier.weight(1f),
+                )
+                LuminChoiceChip(
+                    label = stringResource(R.string.sftp_remote),
+                    selected = paneLayout == PaneLayout.Remote,
+                    onClick = { paneLayout = PaneLayout.Remote },
+                    modifier = Modifier.weight(1f),
+                )
+            }
             Row(
                 Modifier.fillMaxWidth().weight(1f),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (paneLayout != PaneLayout.Remote) {
                 Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     PaneHeader(
                         title = stringResource(R.string.sftp_local),
@@ -1151,6 +1236,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             error = localError,
                             empty = localEntries.isEmpty(),
                             modifier = Modifier.fillMaxWidth().weight(1f),
+                            onRetry = { if (localPath.isNotBlank()) scope.launch { loadLocal(localPath) } },
                         ) {
                             LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 items(localEntries, key = { it.path }) { entry ->
@@ -1196,7 +1282,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         }
                     }
                 }
+                }
 
+                if (paneLayout != PaneLayout.Local) {
                 Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     PaneHeader(
                         title = stringResource(R.string.sftp_remote),
@@ -1211,6 +1299,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         error = remoteError,
                         empty = remoteEntries.isEmpty(),
                         modifier = Modifier.fillMaxWidth().weight(1f),
+                        onRetry = {
+                            val retryPath = remoteRetryPath ?: remotePath
+                            if (retryPath.isNotBlank()) scope.launch { loadRemote(retryPath) }
+                        },
                     ) {
                         LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             items(remoteEntries, key = { it.name }) { entry ->
@@ -1265,6 +1357,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             }
                         }
                     }
+                }
                 }
             }
 
@@ -1347,7 +1440,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         var input by remember { mutableStateOf("") }
         Dialog(onDismissRequest = { leave() }) {
             LuminDialogCard {
-                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.padding(18.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(stringResource(R.string.enter_password), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
                     Text(stringResource(R.string.sftp_password_prompt_hint), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextMuted)
                     OutlinedTextField(
@@ -1385,7 +1478,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         var input by remember(target) { mutableStateOf(target.oldName) }
         Dialog(onDismissRequest = { renameTarget = null }) {
             LuminDialogCard {
-                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.padding(18.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(stringResource(R.string.rename), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
                     OutlinedTextField(
                         value = input,
@@ -1449,7 +1542,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         Dialog(onDismissRequest = { chmodTarget = null }) {
             LuminDialogCard {
                 Column(
-                    Modifier.padding(18.dp).verticalScroll(rememberScrollState()),
+                    Modifier.padding(18.dp).imePadding().verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(stringResource(R.string.sftp_chmod_title), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
@@ -1607,7 +1700,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         var input by remember(pane, type) { mutableStateOf("") }
         Dialog(onDismissRequest = { newEntryTarget = null }) {
             LuminDialogCard {
-                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.padding(18.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
                         stringResource(if (type == NewEntryType.File) R.string.sftp_new_file else R.string.sftp_new_folder),
                         style = MaterialTheme.typography.titleLarge,
@@ -1809,7 +1902,7 @@ private fun PaneHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        PaneIconButton("↑", enabled = canGoUp, onClick = onUp)
+        PaneIconButton(Icons.Default.KeyboardArrowUp, stringResource(R.string.sftp_go_up), enabled = canGoUp, onClick = onUp)
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.labelMedium, color = LuminColors.TextSecondary)
             Text(
@@ -1820,22 +1913,23 @@ private fun PaneHeader(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        PaneIconButton("＋", enabled = canCreate, onClick = onCreate)
+        PaneIconButton(Icons.Default.Add, stringResource(R.string.sftp_new_entry), enabled = canCreate, onClick = onCreate)
     }
 }
 
 @Composable
-private fun PaneIconButton(label: String, enabled: Boolean, onClick: () -> Unit) {
-    Text(
-        label,
-        color = if (enabled) LuminColors.Accent else LuminColors.TextMuted,
-        style = MaterialTheme.typography.titleMedium,
-        modifier = Modifier
-            .clip(LuminControlShape)
-            .background(LuminColors.SurfaceSunken)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-    )
+private fun PaneIconButton(icon: ImageVector, contentDescription: String, enabled: Boolean, onClick: () -> Unit) {
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.clip(LuminControlShape).background(LuminColors.SurfaceSunken),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (enabled) LuminColors.Accent else LuminColors.TextMuted,
+        )
+    }
 }
 
 @Composable
@@ -1844,17 +1938,29 @@ private fun PaneContent(
     error: String?,
     empty: Boolean,
     modifier: Modifier = Modifier,
+    onRetry: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     Box(modifier, contentAlignment = Alignment.Center) {
         when {
             loading -> Text(stringResource(R.string.sftp_loading), color = LuminColors.TextMuted)
-            error != null -> Text(
-                error,
-                color = LuminColors.Danger,
-                style = MaterialTheme.typography.bodySmall,
+            error != null -> Column(
                 modifier = Modifier.padding(12.dp),
-            )
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    error,
+                    color = LuminColors.Danger,
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center,
+                )
+                if (onRetry != null) {
+                    LuminSecondaryButton(onClick = onRetry) {
+                        Text(stringResource(R.string.sftp_retry))
+                    }
+                }
+            }
             empty -> LuminEmptyHint(stringResource(R.string.sftp_empty_dir))
             else -> content()
         }
@@ -1924,6 +2030,7 @@ private fun EntryRow(
         Row(
             Modifier
                 .fillMaxWidth()
+                .heightIn(min = 48.dp)
                 .graphicsLayer { translationX = dragOffset }
                 .clip(LuminControlShape)
                 .background(LuminColors.SurfaceSunken)
@@ -1970,11 +2077,17 @@ private fun EntryRow(
                     }
                 }
                 .combinedClickable(enabled = enabled, onClick = onClick, onLongClick = onLongClick)
+                .semantics { this.selected = selected }
                 .padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(if (isDir) "📁" else "📄", style = MaterialTheme.typography.bodyMedium)
+            Icon(
+                imageVector = if (isDir) FolderIcon else FileIcon,
+                contentDescription = stringResource(if (isDir) R.string.sftp_folder else R.string.sftp_file),
+                tint = if (isDir) LuminColors.Accent else LuminColors.TextMuted,
+                modifier = Modifier.size(20.dp),
+            )
             Column(Modifier.weight(1f)) {
                 Text(
                     name,

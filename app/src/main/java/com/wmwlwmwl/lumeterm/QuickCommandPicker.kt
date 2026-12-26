@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -17,6 +18,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -65,9 +67,7 @@ fun QuickCommandTree(
                     border = BorderStroke(1.dp, LuminColors.BorderSubtle),
                 ) {
                     Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            if (collapsed) "▸ ${node.name}" else "▾ ${node.name}",
-                            color = LuminColors.Accent,
+                        Row(
                             modifier = Modifier.fillMaxWidth().clickable {
                                 if (collapsedFolders.contains(node.path)) {
                                     collapsedFolders.remove(node.path)
@@ -75,7 +75,12 @@ fun QuickCommandTree(
                                     collapsedFolders.add(node.path)
                                 }
                             },
-                        )
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            LuminFolderIcon(open = !collapsed)
+                            Spacer(Modifier.width(8.dp))
+                            Text(node.name, color = LuminColors.Accent)
+                        }
                         if (!collapsed) QuickCommandTree(node.children, collapsedFolders, onPick, depth + 1)
                     }
                 }
@@ -98,11 +103,13 @@ fun QuickCommandPickerDialog(
 ) {
     if (!show) return
     val filtered = if (searchQuery.isBlank()) null else quickCommands.filter {
-        it.name.contains(searchQuery, ignoreCase = true) || it.command.contains(searchQuery, ignoreCase = true)
+        it.name.contains(searchQuery, ignoreCase = true) ||
+            it.command.contains(searchQuery, ignoreCase = true) ||
+            it.group.contains(searchQuery, ignoreCase = true)
     }
     Dialog(onDismissRequest = onDismiss) {
         LuminDialogCard {
-            Column(Modifier.padding(14.dp)) {
+            Column(Modifier.padding(14.dp).imePadding()) {
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                     Text(stringResource(R.string.quick_commands), style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                     LuminSecondaryButton(onClick = { onDismiss(); onManage() }) { Text(stringResource(R.string.manage)) }
@@ -149,7 +156,7 @@ fun QuickCommandConfirmDialog(
     val filledCommand = fillQuickCommandParams(item.command, paramValues)
     Dialog(onDismissRequest = onCancel) {
         LuminDialogCard {
-            Column(Modifier.padding(14.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.padding(14.dp).imePadding().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(stringResource(R.string.send_quick_command), style = MaterialTheme.typography.titleLarge)
                 Text(item.name, color = LuminColors.Accent)
                 params.forEach { (num, label) ->
