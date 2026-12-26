@@ -44,6 +44,23 @@ class LocalFileTreeTest {
     }
 
     @Test
+    fun createsEmptyFileWithoutOverwriting() {
+        val root = Files.createTempDirectory("lumeterm-local-create-file").toFile()
+        try {
+            val created = LocalFileTree.createFile(root, "empty.txt")
+            assertTrue(created.exists())
+            assertEquals(0L, created.length())
+            assertFailsWith<Exception> { LocalFileTree.createFile(root, "empty.txt") }
+
+            File(root, "existing.txt").writeText("keep")
+            assertFailsWith<Exception> { LocalFileTree.createFile(root, "existing.txt") }
+            assertEquals("keep", File(root, "existing.txt").readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun writesAndOverwritesLocalFiles() {
         val root = Files.createTempDirectory("lumeterm-local-write").toFile()
         try {

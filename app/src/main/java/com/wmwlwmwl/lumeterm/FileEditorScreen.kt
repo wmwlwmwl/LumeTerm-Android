@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -32,7 +33,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -351,16 +351,21 @@ internal fun FileEditorScreen(
                         color = LuminColors.Accent,
                     )
                 }
-                saveError?.let {
-                    Text(
-                        it,
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = LuminColors.Danger,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            }
+        }
+
+        saveError?.let {
+            SelectionContainer {
+                Text(
+                    it,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(LuminControlShape)
+                        .background(LuminColors.SurfaceSunken)
+                        .padding(8.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = LuminColors.Danger,
+                )
             }
         }
 

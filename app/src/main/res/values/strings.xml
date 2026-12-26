@@ -477,6 +477,10 @@
     <string name="sftp_transfer_done_with_warning">传输完成：%1$s（%2$s）</string>
     <string name="sftp_pending_commit_title">上次传输未确认</string>
     <string name="sftp_pending_commit_message">上次传输在提交期间中断，以下目标可能已写入，请核对：%1$s</string>
+    <string name="sftp_pending_commit_message_rename">上次重命名在提交期间中断，以下名称可能已变化，请核对：%1$s</string>
+    <string name="sftp_pending_commit_message_placeholder">上次目录重命名被拒绝，以下空占位目录可能仍存在，请核对并手动删除：%1$s</string>
+    <string name="sftp_pending_commit_rename">重命名 %1$s → %2$s（临时名称：%3$s）</string>
+    <string name="sftp_pending_commit_placeholder">目录重命名被拒绝，空占位目录可能仍存在，请核对并手动删除：%1$s</string>
     <string name="sftp_pending_commit_ack">知道了</string>
     <string name="sftp_pending_commit_local">本机</string>
     <string name="sftp_pending_commit_remote">SFTP 主机</string>

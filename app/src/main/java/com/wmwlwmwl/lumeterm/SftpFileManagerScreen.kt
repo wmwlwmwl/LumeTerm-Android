@@ -1012,32 +1012,35 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             message = context.getString(R.string.sftp_name_empty)
             return
         }
+        val localDir = localPath
+        val remoteDir = remotePath
         scope.launch {
             try {
                 when (pane) {
                     Pane.Local -> {
-                        if (!hasLocalPermission || localPath.isBlank()) {
+                        if (!hasLocalPermission || localDir.isBlank()) {
                             message = context.getString(R.string.sftp_storage_permission_first)
                             return@launch
                         }
+                        val dir = File(localDir)
                         withContext(Dispatchers.IO) {
                             if (type == NewEntryType.Folder) {
-                                LocalFileTree.mkdir(File(localPath), trimmed)
+                                LocalFileTree.mkdir(dir, trimmed)
                             } else {
-                                LocalFileTree.createFile(File(localPath), trimmed)
+                                LocalFileTree.createFile(dir, trimmed)
                             }
                         }
-                        loadLocal(localPath)
+                        loadLocal(localDir)
                     }
                     Pane.Remote -> {
                         val r = remote ?: return@launch
                         val child = sanitizeRemoteChildName(trimmed)
                         if (type == NewEntryType.Folder) {
-                            r.mkdir(joinRemotePath(remotePath, child))
+                            r.mkdir(joinRemotePath(remoteDir, child))
                         } else {
-                            r.createFile(joinRemotePath(remotePath, child))
+                            r.createFile(joinRemotePath(remoteDir, child))
                         }
-                        if (connected) loadRemote(remotePath)
+                        if (connected) loadRemote(remoteDir)
                     }
                 }
             } catch (e: Exception) {
@@ -1676,10 +1679,29 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         val localLabel = stringResource(R.string.sftp_pending_commit_local)
         val remoteLabel = stringResource(R.string.sftp_pending_commit_remote)
         val otherHostKeyLabel = stringResource(R.string.sftp_pending_commit_other_hostkey)
+        val renameFormat = stringResource(R.string.sftp_pending_commit_rename)
+        val placeholderFormat = stringResource(R.string.sftp_pending_commit_placeholder)
         val body = targets.joinToString("\n") { item ->
             val sideLabel = if (item.commit.side == PENDING_SIDE_LOCAL) localLabel else remoteLabel
             val label = if (item.otherHostKey) "$otherHostKeyLabel / $sideLabel" else sideLabel
-            "$label：${item.commit.target}"
+            val detail = when {
+                item.commit.oldPath.isNotEmpty() -> String.format(
+                    renameFormat,
+                    item.commit.oldPath,
+                    item.commit.target,
+                    item.commit.tempPath,
+                )
+                item.commit.note == PENDING_NOTE_PLACEHOLDER -> String.format(placeholderFormat, item.commit.target)
+                else -> item.commit.target
+            }
+            "$label：$detail"
+        }
+        val messageText = when {
+            targets.all { it.commit.note == PENDING_NOTE_PLACEHOLDER } ->
+                stringResource(R.string.sftp_pending_commit_message_placeholder, body)
+            targets.all { it.commit.oldPath.isNotEmpty() } ->
+                stringResource(R.string.sftp_pending_commit_message_rename, body)
+            else -> stringResource(R.string.sftp_pending_commit_message, body)
         }
         Dialog(onDismissRequest = {}) {
             LuminDialogCard {
@@ -1690,7 +1712,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         color = LuminColors.TextPrimary,
                     )
                     Text(
-                        stringResource(R.string.sftp_pending_commit_message, body),
+                        messageText,
                         modifier = Modifier
                             .heightIn(max = 320.dp)
                             .verticalScroll(rememberScrollState()),

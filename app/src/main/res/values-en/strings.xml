@@ -476,6 +476,10 @@ Local data is unaffected.</string>
     <string name="sftp_transfer_done_with_warning">Transfer complete: %1$s (%2$s)</string>
     <string name="sftp_pending_commit_title">Previous transfer unconfirmed</string>
     <string name="sftp_pending_commit_message">The previous transfer was interrupted during commit. This target may have been written; please verify: %1$s</string>
+    <string name="sftp_pending_commit_message_rename">The previous rename was interrupted during commit. These names may have changed; please verify: %1$s</string>
+    <string name="sftp_pending_commit_message_placeholder">The previous folder rename was rejected. These empty placeholder folders may remain; verify and delete them manually: %1$s</string>
+    <string name="sftp_pending_commit_rename">Rename %1$s → %2$s (temporary name: %3$s)</string>
+    <string name="sftp_pending_commit_placeholder">Folder rename was rejected; an empty placeholder folder may remain. Verify and delete it manually: %1$s</string>
     <string name="sftp_pending_commit_ack">Got it</string>
     <string name="sftp_pending_commit_local">This device</string>
     <string name="sftp_pending_commit_remote">SFTP host</string>

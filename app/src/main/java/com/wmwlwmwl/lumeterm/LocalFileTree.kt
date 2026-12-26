@@ -518,7 +518,7 @@ object LocalFileTree {
             }
         }
         if (!allowExclusiveCopy) {
-            throw StagingKeptException("存储不支持原子不替换提交，已保留暂存文件：${temp.name}")
+            throw StagingKeptException("存储不支持原子不替换提交，已保留暂存文件：${temp.absolutePath}")
         }
         commitExclusiveCopy(temp, target, expectedKey)
     }

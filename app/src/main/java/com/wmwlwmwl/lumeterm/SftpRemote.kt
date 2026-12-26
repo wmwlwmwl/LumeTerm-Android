@@ -349,11 +349,35 @@ class SftpRemote(
         val resolvedParent = runCatching { ch.realpath(parent) }.getOrDefault(parent)
         val target = joinRemotePath(resolvedParent, name)
         if (lstatOrNull(ch, target) != null) throw IOException("已存在同名文件或文件夹：$name")
+        val created = createStagingTemp(ch, target)
+        val dir = created.first
+        val temp = created.second
         try {
-            // RESUME 只创建或从末尾续写；空输入不会截断并发创建的同名文件
-            ch.put(ByteArrayInputStream(ByteArray(0)), quoteRemotePath(target), ChannelSftp.RESUME)
+            ch.put(ByteArrayInputStream(ByteArray(0)), quoteRemotePath(temp), ChannelSftp.OVERWRITE)
+            chmodOrFail(ch, temp, DEFAULT_FILE_PERMS, "无法设置新文件权限，已取消创建")
+            val commitId = markPendingCommitBlocking(target, PENDING_SIDE_REMOTE)
+            try {
+                // hardlink@openssh.com 由服务器执行 link(2)，目标存在时原子失败，不会替换或截断已有文件
+                ch.hardlink(quoteRemotePath(temp), quoteRemotePath(target))
+            } catch (e: Exception) {
+                val rejected = isServerRejection(e)
+                if (rejected) removePendingCommit(commitId) else LocalStore.clearPendingCommitActive(commitId)
+                if (rejected) {
+                    val exists = runCatching { lstatOrNull(ch, target) }.getOrNull() != null
+                    if (exists) throw IOException("已存在同名文件或文件夹：$name", e)
+                    throw IOException("服务器不支持不覆盖创建文件，已取消", e)
+                }
+                throw IOException("创建文件结果未知，请核对：$name", e)
+            }
+            removePendingCommit(commitId)
+            val tempRemoved = runCatching { ch.rm(quoteRemotePath(temp)) }.isSuccess
+            val dirRemoved = runCatching { ch.rmdir(quoteRemotePath(dir)) }.isSuccess
+            if (!tempRemoved || !dirRemoved) {
+                throw IOException("文件已创建，但暂存文件未能清理，请手动清理：$temp")
+            }
         } catch (e: Exception) {
-            throw IOException("创建文件失败：$name", e)
+            cleanupStaging(ch, dir, temp)
+            throw e
         }
     }
 
@@ -379,13 +403,68 @@ class SftpRemote(
         if (mode !in 0..0x1FF) throw IOException("无效权限：${mode.toString(8)}")
         val attrs = lstatOrNull(ch, path) ?: throw IOException("文件不存在")
         if (attrs.isLink) throw IOException("不支持修改符号链接权限")
+        if (!attrs.isReg) throw IOException("暂不支持修改文件夹或特殊文件权限")
+        // 先用硬链接固定目标 inode，再对固定名称执行 chown/chgrp/chmod，避免检查后路径被替换成符号链接
+        val pin = joinRemotePath(parentRemotePath(path), ".lumeterm-chmod-${randomHex(8)}.tmp")
         try {
-            if (uid != null && uid != attrs.getUId()) ch.chown(uid, quoteRemotePath(path))
-            if (gid != null && gid != attrs.getGId()) ch.chgrp(gid, quoteRemotePath(path))
+            ch.hardlink(quoteRemotePath(path), quoteRemotePath(pin))
         } catch (e: Exception) {
-            throw IOException("无法修改属主或属组", e)
+            throw IOException("服务器不支持安全修改权限（无法固定目标对象），已取消", e)
         }
-        chmodOrFail(ch, path, mode, "无法修改权限")
+        var failure: Throwable? = null
+        try {
+            val pinned = lstatOrNull(ch, pin) ?: throw IOException("无法确认目标对象，已取消")
+            if (!samePinnedFile(attrs, pinned)) throw IOException("目标在修改权限前发生变化，已取消")
+            val originalUid = pinned.getUId()
+            val originalGid = pinned.getGId()
+            val originalMode = pinned.permissions and 0x1FF
+            val targetUid = uid
+            val targetGid = gid
+            val changeUid = targetUid != null && targetUid != originalUid
+            val changeGid = targetGid != null && targetGid != originalGid
+            val changeMode = mode != originalMode
+            var uidTouched = false
+            var gidTouched = false
+            var modeTouched = false
+            try {
+                if (changeUid) {
+                    uidTouched = true
+                    ch.chown(targetUid ?: originalUid, quoteRemotePath(pin))
+                }
+                if (changeGid) {
+                    gidTouched = true
+                    ch.chgrp(targetGid ?: originalGid, quoteRemotePath(pin))
+                }
+                if (changeMode) {
+                    modeTouched = true
+                    ch.chmod(mode, quoteRemotePath(pin))
+                }
+            } catch (e: Exception) {
+                if (uidTouched) runCatching { ch.chown(originalUid, quoteRemotePath(pin)) }
+                if (gidTouched) runCatching { ch.chgrp(originalGid, quoteRemotePath(pin)) }
+                if (modeTouched) runCatching { ch.chmod(originalMode, quoteRemotePath(pin)) }
+                val finalAttrs = runCatching { lstatOrNull(ch, pin) }.getOrNull()
+                val restored = finalAttrs != null &&
+                    finalAttrs.getUId() == originalUid &&
+                    finalAttrs.getGId() == originalGid &&
+                    (finalAttrs.permissions and 0x1FF) == originalMode
+                if (restored) throw IOException("无法修改权限或属主属组，已恢复原状态", e)
+                throw IOException("无法修改权限或属主属组，部分修改可能已生效，请重新读取实际状态", e)
+            }
+        } catch (e: Throwable) {
+            failure = e
+        }
+        val cleanup = runCatching { ch.rm(quoteRemotePath(pin)) }
+        val error = failure
+        if (error != null) {
+            if (cleanup.isFailure) {
+                throw IOException("${error.message}；临时链接未能删除，请核对：$pin", error)
+            }
+            throw error
+        }
+        if (cleanup.isFailure) {
+            throw IOException("权限已修改，但临时链接未能删除，请核对：$pin", cleanup.exceptionOrNull())
+        }
     }
 
     suspend fun rename(oldPath: String, newPath: String) = withChannel { ch ->
@@ -407,12 +486,14 @@ class SftpRemote(
                     }
                     throw e
                 }
+                updatePendingCommitNote(commitId, newPath, PENDING_NOTE_PLACEHOLDER)
                 LocalStore.clearPendingCommitActive(commitId)
                 throw IOException("创建占位目录结果未知，新名称可能已创建，请核对：$newName", e)
             }
             val placeholderAttrs = try {
                 lstatOrNull(ch, newPath) ?: throw IOException("无法确认占位目录，已取消重命名，请核对：$newName")
             } catch (e: Exception) {
+                updatePendingCommitNote(commitId, newPath, PENDING_NOTE_PLACEHOLDER)
                 LocalStore.clearPendingCommitActive(commitId)
                 throw IOException("无法确认占位目录，已取消重命名，请核对：$newName", e)
             }
@@ -427,6 +508,7 @@ class SftpRemote(
                     ) {
                         removePendingCommit(commitId)
                     } else {
+                        updatePendingCommitNote(commitId, newPath, PENDING_NOTE_PLACEHOLDER)
                         LocalStore.clearPendingCommitActive(commitId)
                     }
                     throw e
@@ -448,12 +530,6 @@ class SftpRemote(
             } catch (e: Exception) {
                 throw IOException("无法读取文件内容，已取消重命名", e)
             }
-            try {
-                ch.hardlink(quoteRemotePath(oldPath), quoteRemotePath(newPath))
-            } catch (e: Exception) {
-                if (lstatOrNull(ch, newPath) != null) throw IOException("已存在同名文件或文件夹：$newName", e)
-                throw IOException("服务器不支持不覆盖重命名，已保留原文件", e)
-            }
             // shortcut: SFTP v3 无 renameat2(RENAME_NOREPLACE)，用 hardlink 占新名 + rename 旧名到随机临时名再核对；临时名碰撞窗口极小，升级需服务端原子不替换重命名
             var tempPath: String? = null
             for (i in 0 until 4) {
@@ -463,10 +539,25 @@ class SftpRemote(
                     break
                 }
             }
-            val temp = tempPath ?: throw IOException("重命名失败，新名称已创建，请核对并手动处理：$newName")
+            val temp = tempPath ?: throw IOException("无法选择临时名称，已取消重命名")
+            val commitId = markPendingCommitBlocking(newPath, PENDING_SIDE_REMOTE, oldPath = oldPath, tempPath = temp)
+            try {
+                ch.hardlink(quoteRemotePath(oldPath), quoteRemotePath(newPath))
+            } catch (e: Exception) {
+                val rejected = isServerRejection(e)
+                val newExists = runCatching { lstatOrNull(ch, newPath) }.getOrNull() != null
+                if (newExists) {
+                    LocalStore.clearPendingCommitActive(commitId)
+                    throw IOException("已存在同名文件或文件夹：$newName", e)
+                }
+                if (rejected) removePendingCommit(commitId) else LocalStore.clearPendingCommitActive(commitId)
+                if (rejected) throw IOException("服务器不支持不覆盖重命名，已保留原文件", e)
+                throw IOException("重命名结果未知，新名称可能已创建，请核对：$newName", e)
+            }
             try {
                 ch.rename(quoteRemotePath(oldPath), quoteRemotePath(temp))
             } catch (e: Exception) {
+                LocalStore.clearPendingCommitActive(commitId)
                 if (isServerRejection(e)) {
                     val oldExists = runCatching { lstatOrNull(ch, oldPath) != null }.getOrDefault(false)
                     if (oldExists) {
@@ -478,10 +569,12 @@ class SftpRemote(
             val same = try {
                 sameRemoteFile(ch, temp, newPath, oldHash)
             } catch (e: Exception) {
+                LocalStore.clearPendingCommitActive(commitId)
                 throw IOException("重命名结果未知，新名称可能已创建，请核对：$newName", e)
             }
             if (!same) {
                 val linked = runCatching { ch.hardlink(quoteRemotePath(temp), quoteRemotePath(oldPath)) }.isSuccess
+                LocalStore.clearPendingCommitActive(commitId)
                 if (linked) {
                     val removedTemp = runCatching { ch.rm(quoteRemotePath(temp)) }.isSuccess
                     if (removedTemp) {
@@ -494,11 +587,13 @@ class SftpRemote(
             try {
                 ch.rm(quoteRemotePath(temp))
             } catch (e: Exception) {
+                LocalStore.clearPendingCommitActive(commitId)
                 if (isServerRejection(e)) {
                     throw IOException("重命名已创建新名称，但临时名称未能删除，请核对：$temp 与 $newName", e)
                 }
                 throw IOException("重命名结果未知，新名称可能已创建，请核对：$newName", e)
             }
+            removePendingCommit(commitId)
         }
     }
 
@@ -716,19 +811,35 @@ class SftpRemote(
         removePendingCommit(commitId) || removePendingCommit(commitId)
     }
 
-    private fun markPendingCommitBlocking(target: String, side: String): String {
+    private fun markPendingCommitBlocking(
+        target: String,
+        side: String,
+        oldPath: String = "",
+        tempPath: String = "",
+        note: String = "",
+    ): String {
         val identity = if (side == PENDING_SIDE_LOCAL) PENDING_LOCAL_IDENTITY else remotePendingIdentity
         val id = UUID.randomUUID().toString()
         // 先标记活动再持久化：新页面在记录落盘后、标记前确认时不会误删尚未完成的提交记录
         LocalStore.markPendingCommitActive(id)
-        val saved = runCatching { store.addPendingCommit(identity, PendingCommit(id, side, target)) }
-            .getOrDefault(false)
+        val saved = runCatching {
+            store.addPendingCommit(identity, PendingCommit(id, side, target, oldPath, tempPath, note))
+        }.getOrDefault(false)
         if (!saved) {
             LocalStore.clearPendingCommitActive(id)
             runCatching { store.removePendingCommit(identity, id) }
             throw IOException("无法记录待确认提交，已取消操作")
         }
         return id
+    }
+
+    private fun updatePendingCommitNote(commitId: String, target: String, note: String) {
+        runCatching {
+            store.updatePendingCommit(
+                remotePendingIdentity,
+                PendingCommit(commitId, PENDING_SIDE_REMOTE, target, note = note),
+            )
+        }
     }
 
     private fun removePendingCommit(commitId: String): Boolean {
@@ -748,6 +859,11 @@ class SftpRemote(
             throw IOException(message, e)
         }
     }
+
+    private fun samePinnedFile(a: SftpATTRS, b: SftpATTRS): Boolean =
+        a.isReg && b.isReg && !a.isLink && !b.isLink &&
+            a.size == b.size && a.mTime == b.mTime &&
+            a.permissions == b.permissions && a.getUId() == b.getUId() && a.getGId() == b.getGId()
 
     private fun sameDirectoryPlaceholder(a: SftpATTRS, b: SftpATTRS): Boolean =
         a.isDir && b.isDir && a.permissions == b.permissions && a.getUId() == b.getUId() &&

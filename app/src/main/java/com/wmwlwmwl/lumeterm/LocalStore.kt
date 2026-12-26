@@ -55,11 +55,15 @@ data class SftpConfig(
 const val PENDING_SIDE_REMOTE = "remote"
 const val PENDING_SIDE_LOCAL = "local"
 const val PENDING_LOCAL_IDENTITY = "local"
+const val PENDING_NOTE_PLACEHOLDER = "placeholder"
 
 data class PendingCommit(
     val id: String,
     val side: String,
     val target: String,
+    val oldPath: String = "",
+    val tempPath: String = "",
+    val note: String = "",
 )
 
 class LocalStore(context: Context) {
@@ -320,7 +324,14 @@ class LocalStore(context: Context) {
                 if (id.isBlank() || target.isBlank()) {
                     null
                 } else {
-                    PendingCommit(id = id, side = obj.optString("side").ifBlank { PENDING_SIDE_REMOTE }, target = target)
+                    PendingCommit(
+                        id = id,
+                        side = obj.optString("side").ifBlank { PENDING_SIDE_REMOTE },
+                        target = target,
+                        oldPath = obj.optString("old_path"),
+                        tempPath = obj.optString("temp_path"),
+                        note = obj.optString("note"),
+                    )
                 }
             }
         }.getOrDefault(emptyList())
@@ -346,6 +357,18 @@ class LocalStore(context: Context) {
         }.getOrDefault(false)
     }
 
+    fun updatePendingCommit(identity: String, commit: PendingCommit): Boolean = synchronized(dataLock) {
+        runCatching {
+            val key = "pending_commits_${identity.trim()}"
+            val list = loadPendingCommits(identity)
+            if (list.none { it.id == commit.id }) {
+                false
+            } else {
+                prefs.edit().putString(key, pendingCommitsJson(list.map { if (it.id == commit.id) commit else it })).commit()
+            }
+        }.getOrDefault(false)
+    }
+
     fun removePendingCommit(identity: String, id: String): Boolean = synchronized(dataLock) {
         clearPendingCommitActive(id)
         runCatching {
@@ -360,7 +383,15 @@ class LocalStore(context: Context) {
     private fun pendingCommitsJson(list: List<PendingCommit>): String {
         val arr = org.json.JSONArray()
         for (item in list) {
-            arr.put(org.json.JSONObject().put("id", item.id).put("side", item.side).put("target", item.target))
+            arr.put(
+                org.json.JSONObject()
+                    .put("id", item.id)
+                    .put("side", item.side)
+                    .put("target", item.target)
+                    .put("old_path", item.oldPath)
+                    .put("temp_path", item.tempPath)
+                    .put("note", item.note),
+            )
         }
         return arr.toString()
     }
