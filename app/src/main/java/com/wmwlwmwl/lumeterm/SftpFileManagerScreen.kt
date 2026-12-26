@@ -19,7 +19,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +39,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -49,14 +54,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -67,6 +78,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -77,9 +89,24 @@ import kotlinx.coroutines.withContext
 
 internal enum class Pane { Local, Remote }
 
+private enum class NewEntryType { File, Folder }
+
 private data class RenameTarget(val pane: Pane, val id: String, val oldName: String)
 
-private data class DeleteTarget(val pane: Pane, val id: String, val name: String)
+private data class DeleteTarget(val pane: Pane, val id: String, val name: String, val isDir: Boolean)
+
+private data class FileActionTarget(
+    val pane: Pane,
+    val id: String,
+    val name: String,
+    val isDir: Boolean,
+    val isLink: Boolean,
+    val mode: Int?,
+    val uid: Int? = null,
+    val gid: Int? = null,
+    val ownerName: String? = null,
+    val groupName: String? = null,
+)
 
 private data class OverwritePrompt(val name: String, val count: Int, val hasDir: Boolean, val proceed: () -> Unit)
 
@@ -176,7 +203,11 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
 
     var renameTarget by remember { mutableStateOf<RenameTarget?>(null) }
     var deleteTargets by remember { mutableStateOf<List<DeleteTarget>?>(null) }
-    var newFolderPane by remember { mutableStateOf<Pane?>(null) }
+    var menuTarget by remember { mutableStateOf<FileActionTarget?>(null) }
+    var chmodTarget by remember { mutableStateOf<FileActionTarget?>(null) }
+    var lastChmodMode by remember { mutableStateOf<Int?>(null) }
+    var newEntryPane by remember { mutableStateOf<Pane?>(null) }
+    var newEntryTarget by remember { mutableStateOf<Pair<Pane, NewEntryType>?>(null) }
     var pendingOverwrite by remember { mutableStateOf<OverwritePrompt?>(null) }
     var showLeaveConfirm by remember { mutableStateOf(false) }
     var leaving by remember { mutableStateOf(false) }
@@ -819,10 +850,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     fun deleteSelected() {
         val targets = buildList {
             localEntries.filter { it.path in selectedLocalPaths }.forEach {
-                add(DeleteTarget(Pane.Local, it.path, it.name))
+                add(DeleteTarget(Pane.Local, it.path, it.name, it.isDir))
             }
             remoteEntries.filter { it.name in selectedRemoteNames }.forEach {
-                add(DeleteTarget(Pane.Remote, joinRemotePath(remotePath, it.name), it.name))
+                add(DeleteTarget(Pane.Remote, joinRemotePath(remotePath, it.name), it.name, it.isDir))
             }
         }
         if (targets.isNotEmpty()) deleteTargets = targets
@@ -859,16 +890,82 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         }
     }
 
-    fun renameSelected() {
-        val local = localEntries.filter { it.path in selectedLocalPaths }
-        val remoteSel = remoteEntries.filter { it.name in selectedRemoteNames }
-        if (local.size + remoteSel.size != 1) return
-        if (local.size == 1) {
-            val entry = local.first()
-            renameTarget = RenameTarget(Pane.Local, entry.path, entry.name)
+    fun requestEdit(target: FileActionTarget) {
+        if (!target.isDir) editing = EditTarget(target.pane, target.id, target.name)
+    }
+
+    fun requestRename(target: FileActionTarget) {
+        renameTarget = RenameTarget(target.pane, target.id, target.name)
+    }
+
+    fun requestDelete(target: FileActionTarget) {
+        if (target.pane == Pane.Local) {
+            if (selectedLocalPaths.size > 1 && target.id in selectedLocalPaths) {
+                deleteSelected()
+            } else {
+                selectedLocalPaths = setOf(target.id)
+                selectedRemoteNames = emptySet()
+                deleteSelected()
+            }
         } else {
-            val entry = remoteSel.first()
-            renameTarget = RenameTarget(Pane.Remote, joinRemotePath(remotePath, entry.name), entry.name)
+            if (selectedRemoteNames.size > 1 && target.name in selectedRemoteNames) {
+                deleteSelected()
+            } else {
+                selectedRemoteNames = setOf(target.name)
+                selectedLocalPaths = emptySet()
+                deleteSelected()
+            }
+        }
+    }
+
+    fun requestUpload(target: FileActionTarget) {
+        if (target.pane != Pane.Local) return
+        if (!(selectedLocalPaths.size > 1 && target.id in selectedLocalPaths)) {
+            selectedLocalPaths = setOf(target.id)
+            selectedRemoteNames = emptySet()
+        }
+        uploadSelected()
+    }
+
+    fun requestDownload(target: FileActionTarget) {
+        if (target.pane != Pane.Remote) return
+        if (!(selectedRemoteNames.size > 1 && target.name in selectedRemoteNames)) {
+            selectedRemoteNames = setOf(target.name)
+            selectedLocalPaths = emptySet()
+        }
+        downloadSelected()
+    }
+
+    fun requestChmod(target: FileActionTarget) {
+        if (target.pane != Pane.Remote) return
+        scope.launch {
+            val names = if (target.uid != null && target.gid != null) {
+                runCatching { remote?.ownerNames(target.uid, target.gid) }.getOrNull()
+            } else {
+                null
+            }
+            chmodTarget = target.copy(ownerName = names?.first, groupName = names?.second)
+        }
+    }
+
+    fun chmodEntry(target: FileActionTarget, mode: Int, uid: Int?, gid: Int?) {
+        if (target.pane != Pane.Remote) return
+        if (target.isLink) {
+            message = context.getString(R.string.sftp_chmod_symlink)
+            return
+        }
+        scope.launch {
+            try {
+                (remote ?: throw IllegalStateException(context.getString(R.string.sftp_not_connected)))
+                    .chmod(target.id, mode, uid, gid)
+                lastChmodMode = mode
+                message = context.getString(R.string.sftp_chmod_done, (mode and 0x1FF).toString(8).padStart(3, '0'))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = context.getString(R.string.sftp_operation_failed, context.userErrorText(e))
+            }
+            if (connected) loadRemote(remotePath)
         }
     }
 
@@ -909,7 +1006,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         }
     }
 
-    fun createFolder(pane: Pane, name: String) {
+    fun createEntry(pane: Pane, type: NewEntryType, name: String) {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) {
             message = context.getString(R.string.sftp_name_empty)
@@ -923,12 +1020,23 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             message = context.getString(R.string.sftp_storage_permission_first)
                             return@launch
                         }
-                        withContext(Dispatchers.IO) { LocalFileTree.mkdir(File(localPath), trimmed) }
+                        withContext(Dispatchers.IO) {
+                            if (type == NewEntryType.Folder) {
+                                LocalFileTree.mkdir(File(localPath), trimmed)
+                            } else {
+                                LocalFileTree.createFile(File(localPath), trimmed)
+                            }
+                        }
                         loadLocal(localPath)
                     }
                     Pane.Remote -> {
                         val r = remote ?: return@launch
-                        r.mkdir(joinRemotePath(remotePath, sanitizeRemoteChildName(trimmed)))
+                        val child = sanitizeRemoteChildName(trimmed)
+                        if (type == NewEntryType.Folder) {
+                            r.mkdir(joinRemotePath(remotePath, child))
+                        } else {
+                            r.createFile(joinRemotePath(remotePath, child))
+                        }
                         if (connected) loadRemote(remotePath)
                     }
                 }
@@ -948,8 +1056,6 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     val selectedLocalEntries = localEntries.filter { it.path in selectedLocalPaths }
     val selectedRemoteEntries = remoteEntries.filter { it.name in selectedRemoteNames }
     val selectionCount = selectedLocalEntries.size + selectedRemoteEntries.size
-    val singleLocalFile = selectedLocalEntries.singleOrNull()?.takeIf { !it.isDir }
-    val singleRemoteFile = selectedRemoteEntries.singleOrNull()?.takeIf { !it.isDir }
 
     Column(
         Modifier
@@ -1007,7 +1113,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             localPath != localRoot?.absolutePath && activeTransfer == null,
                         canCreate = hasLocalPermission && localRoot != null && activeTransfer == null,
                         onUp = { localUp() },
-                        onCreate = { newFolderPane = Pane.Local },
+                        onCreate = { newEntryPane = Pane.Local },
                     )
                     if (!hasLocalPermission) {
                         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
@@ -1031,6 +1137,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         ) {
                             LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 items(localEntries, key = { it.path }) { entry ->
+                                    val target = FileActionTarget(Pane.Local, entry.path, entry.name, entry.isDir, entry.isLink, null)
                                     EntryRow(
                                         name = entry.name,
                                         isDir = entry.isDir,
@@ -1039,25 +1146,33 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                                         enabled = activeTransfer == null,
                                         onClick = {
                                             when {
-                                                selectedLocalPaths.isNotEmpty() -> {
-                                                    selectedLocalPaths = toggleSelection(selectedLocalPaths, entry.path)
-                                                    selectedRemoteNames = emptySet()
-                                                }
-                                                selectedRemoteNames.isNotEmpty() -> {
-                                                    selectedLocalPaths = setOf(entry.path)
-                                                    selectedRemoteNames = emptySet()
+                                                selectedLocalPaths.isNotEmpty() || selectedRemoteNames.isNotEmpty() -> {
+                                                    if (selectedRemoteNames.isNotEmpty()) {
+                                                        selectedLocalPaths = setOf(entry.path)
+                                                        selectedRemoteNames = emptySet()
+                                                    } else {
+                                                        selectedLocalPaths = toggleSelection(selectedLocalPaths, entry.path)
+                                                    }
                                                 }
                                                 entry.isDir -> openLocalDir(entry)
-                                                else -> {
-                                                    selectedLocalPaths = setOf(entry.path)
-                                                    selectedRemoteNames = emptySet()
-                                                }
+                                                else -> menuTarget = target
                                             }
                                         },
-                                        onLongClick = {
-                                            selectedRemoteNames = emptySet()
-                                            selectedLocalPaths = selectedLocalPaths + entry.path
+                                        onLongClick = { menuTarget = target },
+                                        onSwipeSelect = {
+                                            if (selectedRemoteNames.isNotEmpty()) {
+                                                selectedLocalPaths = setOf(entry.path)
+                                                selectedRemoteNames = emptySet()
+                                            } else {
+                                                selectedLocalPaths = toggleSelection(selectedLocalPaths, entry.path)
+                                            }
                                         },
+                                        menuExpanded = menuTarget?.pane == Pane.Local && menuTarget?.id == entry.path,
+                                        onDismissMenu = { menuTarget = null },
+                                        onUpload = { requestUpload(target) },
+                                        onEdit = { requestEdit(target) },
+                                        onRename = { requestRename(target) },
+                                        onDelete = { requestDelete(target) },
                                     )
                                 }
                             }
@@ -1072,7 +1187,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         canGoUp = remotePath.isNotBlank() && remotePath != "/" && activeTransfer == null,
                         canCreate = connected && activeTransfer == null,
                         onUp = { remoteUp() },
-                        onCreate = { newFolderPane = Pane.Remote },
+                        onCreate = { newEntryPane = Pane.Remote },
                     )
                     PaneContent(
                         loading = remoteLoading,
@@ -1082,6 +1197,16 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     ) {
                         LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             items(remoteEntries, key = { it.name }) { entry ->
+                                val target = FileActionTarget(
+                                    Pane.Remote,
+                                    joinRemotePath(remotePath, entry.name),
+                                    entry.name,
+                                    entry.isDir,
+                                    entry.isLink,
+                                    entry.permissions and 0x1FF,
+                                    entry.uid.takeIf { it >= 0 },
+                                    entry.gid.takeIf { it >= 0 },
+                                )
                                 EntryRow(
                                     name = if (entry.isLink) "${entry.name} ↗" else entry.name,
                                     isDir = entry.isDir,
@@ -1090,25 +1215,34 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                                     enabled = activeTransfer == null,
                                     onClick = {
                                         when {
-                                            selectedRemoteNames.isNotEmpty() -> {
-                                                selectedRemoteNames = toggleSelection(selectedRemoteNames, entry.name)
-                                                selectedLocalPaths = emptySet()
-                                            }
-                                            selectedLocalPaths.isNotEmpty() -> {
-                                                selectedRemoteNames = setOf(entry.name)
-                                                selectedLocalPaths = emptySet()
+                                            selectedLocalPaths.isNotEmpty() || selectedRemoteNames.isNotEmpty() -> {
+                                                if (selectedLocalPaths.isNotEmpty()) {
+                                                    selectedRemoteNames = setOf(entry.name)
+                                                    selectedLocalPaths = emptySet()
+                                                } else {
+                                                    selectedRemoteNames = toggleSelection(selectedRemoteNames, entry.name)
+                                                }
                                             }
                                             entry.isDir -> openRemoteDir(entry)
-                                            else -> {
-                                                selectedRemoteNames = setOf(entry.name)
-                                                selectedLocalPaths = emptySet()
-                                            }
+                                            else -> menuTarget = target
                                         }
                                     },
-                                    onLongClick = {
-                                        selectedLocalPaths = emptySet()
-                                        selectedRemoteNames = selectedRemoteNames + entry.name
+                                    onLongClick = { menuTarget = target },
+                                    onSwipeSelect = {
+                                        if (selectedLocalPaths.isNotEmpty()) {
+                                            selectedRemoteNames = setOf(entry.name)
+                                            selectedLocalPaths = emptySet()
+                                        } else {
+                                            selectedRemoteNames = toggleSelection(selectedRemoteNames, entry.name)
+                                        }
                                     },
+                                    menuExpanded = menuTarget?.pane == Pane.Remote && menuTarget?.id == target.id,
+                                    onDismissMenu = { menuTarget = null },
+                                    onDownload = { requestDownload(target) },
+                                    onEdit = { requestEdit(target) },
+                                    onRename = { requestRename(target) },
+                                    onChmod = { requestChmod(target) },
+                                    onDelete = { requestDelete(target) },
                                 )
                             }
                         }
@@ -1188,46 +1322,6 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 )
             }
 
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                LuminPrimaryButton(
-                    onClick = {
-                        when {
-                            !hasLocalPermission -> message = context.getString(R.string.sftp_storage_permission_first)
-                            selectedLocalPaths.isEmpty() -> message = context.getString(R.string.sftp_select_local_first)
-                            else -> uploadSelected()
-                        }
-                    },
-                    enabled = connected && activeTransfer == null && selectedLocalPaths.isNotEmpty(),
-                ) { Text(stringResource(R.string.sftp_upload)) }
-                LuminPrimaryButton(
-                    onClick = {
-                        when {
-                            !hasLocalPermission -> message = context.getString(R.string.sftp_storage_permission_first)
-                            selectedRemoteNames.isEmpty() -> message = context.getString(R.string.sftp_select_remote_first)
-                            else -> downloadSelected()
-                        }
-                    },
-                    enabled = connected && activeTransfer == null && selectedRemoteNames.isNotEmpty(),
-                ) { Text(stringResource(R.string.sftp_download)) }
-                LuminSecondaryButton(
-                    onClick = {
-                        singleLocalFile?.let { editing = EditTarget(Pane.Local, it.path, it.name) }
-                            ?: singleRemoteFile?.let { editing = EditTarget(Pane.Remote, joinRemotePath(remotePath, it.name), it.name) }
-                    },
-                    enabled = activeTransfer == null && (singleLocalFile != null || singleRemoteFile != null),
-                ) { Text(stringResource(R.string.sftp_edit)) }
-                LuminSecondaryButton(
-                    onClick = { renameSelected() },
-                    enabled = activeTransfer == null && selectionCount == 1,
-                ) { Text(stringResource(R.string.rename)) }
-                LuminDangerButton(
-                    onClick = { deleteSelected() },
-                    enabled = activeTransfer == null && selectionCount > 0,
-                ) { Text(stringResource(R.string.delete)) }
-            }
         }
     }
 
@@ -1302,30 +1396,225 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         }
     }
 
-    newFolderPane?.let { pane ->
-        var input by remember(pane) { mutableStateOf("") }
-        Dialog(onDismissRequest = { newFolderPane = null }) {
+    chmodTarget?.let { target ->
+        var modeInput by remember(target) {
+            mutableStateOf(
+                target.mode?.let { (it and 0x1FF).toString(8).padStart(3, '0') }
+                    ?: if (target.isDir) "755" else "644",
+            )
+        }
+        var ownerInput by remember(target) {
+            mutableStateOf(
+                when {
+                    target.uid == null -> ""
+                    target.ownerName != null -> "${target.ownerName}(${target.uid})"
+                    else -> target.uid.toString()
+                },
+            )
+        }
+        var groupInput by remember(target) {
+            mutableStateOf(
+                when {
+                    target.gid == null -> ""
+                    target.groupName != null -> "${target.groupName}(${target.gid})"
+                    else -> target.gid.toString()
+                },
+            )
+        }
+        val modeValue = modeInput.trim().takeIf { Regex("[0-7]{3}").matches(it) }?.toInt(8)
+        val bits = modeValue ?: 0
+        fun setBit(mask: Int, checked: Boolean) {
+            val current = modeValue ?: 0
+            val next = if (checked) current or mask else current and mask.inv()
+            modeInput = (next and 0x1FF).toString(8).padStart(3, '0')
+        }
+        Dialog(onDismissRequest = { chmodTarget = null }) {
+            LuminDialogCard {
+                Column(
+                    Modifier.padding(18.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(stringResource(R.string.sftp_chmod_title), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
+                    Text(target.id, style = MaterialTheme.typography.bodySmall, color = LuminColors.TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    OutlinedTextField(
+                        value = ownerInput,
+                        onValueChange = { ownerInput = it },
+                        label = { Text(stringResource(R.string.sftp_chmod_owner)) },
+                        placeholder = { Text("UID") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = LuminControlShape,
+                        colors = luminTextFieldColors(),
+                    )
+                    OutlinedTextField(
+                        value = groupInput,
+                        onValueChange = { groupInput = it },
+                        label = { Text(stringResource(R.string.sftp_chmod_group)) },
+                        placeholder = { Text("GID") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = LuminControlShape,
+                        colors = luminTextFieldColors(),
+                    )
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f))
+                        Text(
+                            stringResource(R.string.sftp_chmod_read),
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LuminColors.TextMuted,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            stringResource(R.string.sftp_chmod_write),
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LuminColors.TextMuted,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            stringResource(R.string.sftp_chmod_execute),
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LuminColors.TextMuted,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                    PermissionRow(
+                        label = stringResource(R.string.sftp_chmod_user),
+                        read = bits and 0x100 != 0,
+                        write = bits and 0x080 != 0,
+                        execute = bits and 0x040 != 0,
+                        onRead = { setBit(0x100, it) },
+                        onWrite = { setBit(0x080, it) },
+                        onExecute = { setBit(0x040, it) },
+                    )
+                    PermissionRow(
+                        label = stringResource(R.string.sftp_chmod_group_perm),
+                        read = bits and 0x020 != 0,
+                        write = bits and 0x010 != 0,
+                        execute = bits and 0x008 != 0,
+                        onRead = { setBit(0x020, it) },
+                        onWrite = { setBit(0x010, it) },
+                        onExecute = { setBit(0x008, it) },
+                    )
+                    PermissionRow(
+                        label = stringResource(R.string.sftp_chmod_others),
+                        read = bits and 0x004 != 0,
+                        write = bits and 0x002 != 0,
+                        execute = bits and 0x001 != 0,
+                        onRead = { setBit(0x004, it) },
+                        onWrite = { setBit(0x002, it) },
+                        onExecute = { setBit(0x001, it) },
+                    )
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = modeInput,
+                            onValueChange = { modeInput = it },
+                            label = { Text(stringResource(R.string.sftp_chmod_octal)) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            shape = LuminControlShape,
+                            colors = luminTextFieldColors(),
+                        )
+                        LuminTextAction(
+                            onClick = { lastChmodMode?.let { modeInput = (it and 0x1FF).toString(8).padStart(3, '0') } },
+                            enabled = lastChmodMode != null,
+                        ) { Text(stringResource(R.string.sftp_chmod_apply_last)) }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        LuminSecondaryButton(onClick = { chmodTarget = null }, modifier = Modifier.weight(1f)) {
+                            Text(stringResource(R.string.cancel))
+                        }
+                        LuminPrimaryButton(
+                            onClick = {
+                                val modeText = modeInput.trim()
+                                val uidText = ownerInput.trim()
+                                val gidText = groupInput.trim()
+                                val uid = parseIdInput(uidText)
+                                val gid = parseIdInput(gidText)
+                                when {
+                                    !Regex("[0-7]{3}").matches(modeText) -> message = context.getString(R.string.sftp_chmod_invalid)
+                                    (uidText.isNotEmpty() && (uid == null || uid < 0)) ||
+                                        (gidText.isNotEmpty() && (gid == null || gid < 0)) ->
+                                        message = context.getString(R.string.sftp_chmod_invalid_owner)
+                                    else -> {
+                                        chmodTarget = null
+                                        chmodEntry(target, modeText.toInt(8), uid, gid)
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(stringResource(R.string.confirm)) }
+                    }
+                }
+            }
+        }
+    }
+
+    newEntryPane?.let { pane ->
+        Dialog(onDismissRequest = { newEntryPane = null }) {
             LuminDialogCard {
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(stringResource(R.string.new_folder), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
+                    Text(stringResource(R.string.sftp_new_entry), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        LuminPrimaryButton(
+                            onClick = {
+                                newEntryPane = null
+                                newEntryTarget = pane to NewEntryType.File
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(stringResource(R.string.sftp_new_file)) }
+                        LuminPrimaryButton(
+                            onClick = {
+                                newEntryPane = null
+                                newEntryTarget = pane to NewEntryType.Folder
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(stringResource(R.string.sftp_new_folder)) }
+                    }
+                    LuminSecondaryButton(onClick = { newEntryPane = null }, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                }
+            }
+        }
+    }
+
+    newEntryTarget?.let { (pane, type) ->
+        var input by remember(pane, type) { mutableStateOf("") }
+        Dialog(onDismissRequest = { newEntryTarget = null }) {
+            LuminDialogCard {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        stringResource(if (type == NewEntryType.File) R.string.sftp_new_file else R.string.sftp_new_folder),
+                        style = MaterialTheme.typography.titleLarge,
+                        color = LuminColors.TextPrimary,
+                    )
                     OutlinedTextField(
                         value = input,
                         onValueChange = { input = it },
-                        label = { Text(stringResource(R.string.sftp_folder_name)) },
+                        label = {
+                            Text(stringResource(if (type == NewEntryType.File) R.string.sftp_file_name else R.string.sftp_folder_name))
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         shape = LuminControlShape,
                         colors = luminTextFieldColors(),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        LuminSecondaryButton(onClick = { newFolderPane = null }, modifier = Modifier.weight(1f)) {
+                        LuminSecondaryButton(onClick = { newEntryTarget = null }, modifier = Modifier.weight(1f)) {
                             Text(stringResource(R.string.cancel))
                         }
                         LuminPrimaryButton(
                             onClick = {
                                 val name = input
-                                newFolderPane = null
-                                createFolder(pane, name)
+                                newEntryTarget = null
+                                createEntry(pane, type, name)
                             },
                             modifier = Modifier.weight(1f),
                         ) { Text(stringResource(R.string.confirm)) }
@@ -1338,10 +1627,11 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     deleteTargets?.let { targets ->
         ConfirmDialog(
             title = stringResource(R.string.sftp_delete_confirm_title),
-            text = if (targets.size == 1) {
-                stringResource(R.string.sftp_delete_confirm_message, targets.first().name)
-            } else {
-                stringResource(R.string.sftp_delete_confirm_multi, targets.size)
+            text = when {
+                targets.size == 1 && targets.first().isDir -> stringResource(R.string.sftp_delete_confirm_message, targets.first().name)
+                targets.size == 1 -> stringResource(R.string.sftp_delete_confirm_file, targets.first().name)
+                targets.any { it.isDir } -> stringResource(R.string.sftp_delete_confirm_multi, targets.size)
+                else -> stringResource(R.string.sftp_delete_confirm_multi_files, targets.size)
             },
             onCancel = { deleteTargets = null },
             onConfirm = {
@@ -1521,6 +1811,40 @@ private fun PaneContent(
 }
 
 @Composable
+private fun PermissionRow(
+    label: String,
+    read: Boolean,
+    write: Boolean,
+    execute: Boolean,
+    onRead: (Boolean) -> Unit,
+    onWrite: (Boolean) -> Unit,
+    onExecute: (Boolean) -> Unit,
+) {
+    val colors = CheckboxDefaults.colors(
+        checkedColor = LuminColors.Accent,
+        checkmarkColor = LuminColors.OnAccent,
+        uncheckedColor = LuminColors.TextMuted,
+    )
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            label,
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.bodySmall,
+            color = LuminColors.TextSecondary,
+        )
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            Checkbox(checked = read, onCheckedChange = onRead, colors = colors)
+        }
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            Checkbox(checked = write, onCheckedChange = onWrite, colors = colors)
+        }
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            Checkbox(checked = execute, onCheckedChange = onExecute, colors = colors)
+        }
+    }
+}
+
+@Composable
 private fun EntryRow(
     name: String,
     isDir: Boolean,
@@ -1529,35 +1853,153 @@ private fun EntryRow(
     enabled: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onSwipeSelect: () -> Unit,
+    menuExpanded: Boolean,
+    onDismissMenu: () -> Unit,
+    onUpload: (() -> Unit)? = null,
+    onDownload: (() -> Unit)? = null,
+    onEdit: () -> Unit,
+    onRename: () -> Unit,
+    onChmod: (() -> Unit)? = null,
+    onDelete: () -> Unit,
 ) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(LuminControlShape)
-            .background(if (selected) LuminColors.Accent.copy(alpha = 0.18f) else LuminColors.SurfaceSunken)
-            .combinedClickable(enabled = enabled, onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 6.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Text(if (isDir) "📁" else "📄", style = MaterialTheme.typography.bodyMedium)
-        Column(Modifier.weight(1f)) {
-            Text(
-                name,
-                style = MaterialTheme.typography.bodyMedium,
-                color = LuminColors.TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (detail.isNotBlank()) {
+    val swipeSelect by rememberUpdatedState(onSwipeSelect)
+    val haptic = LocalHapticFeedback.current
+    val thresholdPx = with(LocalDensity.current) { 72.dp.toPx() }
+    var dragOffset by remember { mutableStateOf(0f) }
+    val dragProgress = (abs(dragOffset) / thresholdPx).coerceIn(0f, 1f)
+    Box(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .graphicsLayer { translationX = dragOffset }
+                .clip(LuminControlShape)
+                .background(LuminColors.SurfaceSunken)
+                .background(LuminColors.Accent.copy(alpha = if (selected) 0.18f else 0.14f * dragProgress))
+                .pointerInput(enabled) {
+                    if (!enabled) return@pointerInput
+                    val touchSlop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var totalX = 0f
+                        var totalY = 0f
+                        var active = false
+                        var triggered = false
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    if (active && abs(totalX) >= thresholdPx) swipeSelect()
+                                    break
+                                }
+                                val delta = change.position - change.previousPosition
+                                totalX += delta.x
+                                totalY += delta.y
+                                if (!active) {
+                                    if (abs(totalX) > abs(totalY) * 2f && abs(totalX) > touchSlop) {
+                                        active = true
+                                    } else if (abs(totalY) > touchSlop) {
+                                        break
+                                    }
+                                }
+                                if (active) {
+                                    change.consume()
+                                    dragOffset = totalX
+                                    if (!triggered && abs(totalX) >= thresholdPx) {
+                                        triggered = true
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    }
+                                }
+                            }
+                        } finally {
+                            dragOffset = 0f
+                        }
+                    }
+                }
+                .combinedClickable(enabled = enabled, onClick = onClick, onLongClick = onLongClick)
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(if (isDir) "📁" else "📄", style = MaterialTheme.typography.bodyMedium)
+            Column(Modifier.weight(1f)) {
                 Text(
-                    detail,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = LuminColors.TextMuted,
+                    name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = LuminColors.TextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (detail.isNotBlank()) {
+                    Text(
+                        detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LuminColors.TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
+            if (selected || dragProgress > 0f) {
+                Text(
+                    if (selected || dragProgress >= 0.5f) "✓" else "○",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = LuminColors.Accent.copy(alpha = if (selected) 1f else dragProgress.coerceIn(0.25f, 1f)),
+                )
+            }
+        }
+        DropdownMenu(expanded = menuExpanded, onDismissRequest = onDismissMenu) {
+            onUpload?.let { action ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.sftp_upload)) },
+                    onClick = {
+                        action()
+                        onDismissMenu()
+                    },
+                )
+            }
+            onDownload?.let { action ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.sftp_download)) },
+                    onClick = {
+                        action()
+                        onDismissMenu()
+                    },
+                )
+            }
+            if (!isDir) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.sftp_edit)) },
+                    onClick = {
+                        onEdit()
+                        onDismissMenu()
+                    },
+                )
+            }
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.rename)) },
+                onClick = {
+                    onRename()
+                    onDismissMenu()
+                },
+            )
+            onChmod?.let { action ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.sftp_chmod)) },
+                    onClick = {
+                        action()
+                        onDismissMenu()
+                    },
+                )
+            }
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.delete)) },
+                onClick = {
+                    onDelete()
+                    onDismissMenu()
+                },
+            )
         }
     }
 }
@@ -1586,6 +2028,13 @@ private fun ActionConfirmDialog(
             }
         }
     }
+}
+
+private fun parseIdInput(text: String): Int? {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return null
+    val match = Regex("""\((\d+)\)$""").find(trimmed)
+    return (match?.groupValues?.get(1) ?: trimmed).toIntOrNull()
 }
 
 internal fun toggleSelection(current: Set<String>, key: String): Set<String> =

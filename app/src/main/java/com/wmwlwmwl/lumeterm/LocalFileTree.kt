@@ -184,6 +184,19 @@ object LocalFileTree {
         return target
     }
 
+    fun createFile(dir: File, name: String): File {
+        val target = File(dir, requireSafeChildName(name))
+        if (Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) throw IOException("已存在同名文件或文件夹")
+        try {
+            Files.newOutputStream(target.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).close()
+        } catch (e: FileAlreadyExistsException) {
+            throw IOException("已存在同名文件或文件夹", e)
+        } catch (e: IOException) {
+            throw IOException("创建文件失败：$name", e)
+        }
+        return target
+    }
+
     fun ensureDir(dir: File, name: String, exclusive: Boolean = false): File {
         val target = File(dir, requireSafeChildName(name))
         if (target.exists()) {

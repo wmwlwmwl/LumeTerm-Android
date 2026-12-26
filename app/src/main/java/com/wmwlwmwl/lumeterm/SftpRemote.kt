@@ -31,6 +31,8 @@ data class RemoteEntry(
     val size: Long,
     val modifiedAt: Long,
     val permissions: Int,
+    val uid: Int = -1,
+    val gid: Int = -1,
 )
 
 data class RemoteStat(val size: Long, val modifiedAt: Long, val isDir: Boolean = false, val isLink: Boolean = false)
@@ -163,6 +165,8 @@ class SftpRemote(
                     size = attrs.size,
                     modifiedAt = attrs.mTime.toLong() * 1000L,
                     permissions = attrs.permissions,
+                    uid = attrs.getUId(),
+                    gid = attrs.getGId(),
                 )
             }
             .toList()
@@ -339,7 +343,50 @@ class SftpRemote(
         ensureRemoteDirs(ch, path, exclusive)
     }
 
+    suspend fun createFile(path: String) = withChannel { ch ->
+        val name = path.substringAfterLast('/')
+        val parent = parentRemotePath(path)
+        val resolvedParent = runCatching { ch.realpath(parent) }.getOrDefault(parent)
+        val target = joinRemotePath(resolvedParent, name)
+        if (lstatOrNull(ch, target) != null) throw IOException("已存在同名文件或文件夹：$name")
+        try {
+            // RESUME 只创建或从末尾续写；空输入不会截断并发创建的同名文件
+            ch.put(ByteArrayInputStream(ByteArray(0)), quoteRemotePath(target), ChannelSftp.RESUME)
+        } catch (e: Exception) {
+            throw IOException("创建文件失败：$name", e)
+        }
+    }
+
     suspend fun verifyDirectory(path: String) = withChannel { ch -> requireRemoteDir(ch, path) }
+
+    suspend fun ownerNames(uid: Int, gid: Int): Pair<String?, String?> = withChannel { ch ->
+        readIdName(ch, "/etc/passwd", uid) to readIdName(ch, "/etc/group", gid)
+    }
+
+    private fun readIdName(ch: ChannelSftp, path: String, id: Int): String? = runCatching {
+        val out = ByteArrayOutputStream()
+        ch.get(quoteRemotePath(path), out)
+        out.toString(Charsets.UTF_8.name()).lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .firstOrNull { line ->
+                val parts = line.split(':')
+                parts.size > 2 && parts[2].toIntOrNull() == id
+            }?.substringBefore(':')
+    }.getOrNull()
+
+    suspend fun chmod(path: String, mode: Int, uid: Int? = null, gid: Int? = null) = withChannel { ch ->
+        if (mode !in 0..0x1FF) throw IOException("无效权限：${mode.toString(8)}")
+        val attrs = lstatOrNull(ch, path) ?: throw IOException("文件不存在")
+        if (attrs.isLink) throw IOException("不支持修改符号链接权限")
+        try {
+            if (uid != null && uid != attrs.getUId()) ch.chown(uid, quoteRemotePath(path))
+            if (gid != null && gid != attrs.getGId()) ch.chgrp(gid, quoteRemotePath(path))
+        } catch (e: Exception) {
+            throw IOException("无法修改属主或属组", e)
+        }
+        chmodOrFail(ch, path, mode, "无法修改权限")
+    }
 
     suspend fun rename(oldPath: String, newPath: String) = withChannel { ch ->
         val oldAttrs = lstatOrNull(ch, oldPath) ?: throw IOException("文件不存在")
