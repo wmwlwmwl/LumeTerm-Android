@@ -38,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -543,16 +544,21 @@ fun LuminEmptyState(
             .clip(LuminCardShape)
             .background(LuminColors.SurfaceOverlay)
             .border(1.dp, LuminColors.BorderSubtle, LuminCardShape)
-            .padding(horizontal = 20.dp, vertical = 28.dp),
+            .padding(horizontal = 20.dp, vertical = 22.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        LuminDot(LuminColors.Accent, 10.dp)
         Text(title, style = MaterialTheme.typography.titleMedium, color = LuminColors.TextPrimary)
         if (!description.isNullOrBlank()) {
-            Text(description, style = MaterialTheme.typography.bodyMedium, color = LuminColors.TextMuted)
+            Text(
+                description,
+                style = MaterialTheme.typography.bodyMedium,
+                color = LuminColors.TextMuted,
+                textAlign = TextAlign.Center,
+            )
         }
         if (actionLabel != null && onAction != null) {
+            Spacer(Modifier.height(6.dp))
             LuminPrimaryButton(onClick = onAction) { Text(actionLabel) }
         }
     }

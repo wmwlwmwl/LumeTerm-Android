@@ -6,7 +6,9 @@ import android.util.Log
 import androidx.core.content.FileProvider
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Collections
 import java.util.Date
+import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -134,6 +136,29 @@ object AppLog {
             if (enabled.get()) {
                 forceAppend("I", "AppLog", "cleared")
             }
+        }
+    }
+
+    /** 崩溃时同步落盘：进程即将退出，不能走异步队列；只写异常类型与栈帧，不写可能含用户数据的消息 */
+    fun crash(tag: String, msg: String, err: Throwable) {
+        if (!enabled.get()) return
+        val file = logFile ?: return
+        runCatching {
+            val at = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+            file.appendText("$at E/$tag: $msg\n${sanitizedTrace(err)}\n")
+        }
+    }
+
+    private fun sanitizedTrace(err: Throwable): String = buildString {
+        val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+        var current: Throwable? = err
+        var first = true
+        while (current != null && seen.add(current)) {
+            if (!first) append("Caused by: ")
+            first = false
+            append(current.javaClass.name).append('\n')
+            for (frame in current.stackTrace) append("    at ").append(frame).append('\n')
+            current = current.cause
         }
     }
 

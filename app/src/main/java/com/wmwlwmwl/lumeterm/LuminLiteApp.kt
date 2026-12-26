@@ -521,6 +521,7 @@ fun LuminLiteApp(
             }
             AppScreen.Credentials, AppScreen.ProxyNodes -> navigateBack(AppScreen.Settings)
             AppScreen.Settings, AppScreen.About, AppScreen.SyncSettings, AppScreen.QuickCommands -> navigateHome()
+            is AppScreen.SftpFiles -> navigateBack(AppScreen.Home)
             else -> navigateHome()
         }
     }
@@ -637,6 +638,7 @@ fun LuminLiteApp(
     val visibleTerminalScreen = when {
         screen is AppScreen.Terminal -> screen as AppScreen.Terminal
         screen == AppScreen.QuickCommands && previousScreen is AppScreen.Terminal -> previousScreen as AppScreen.Terminal
+        screen is AppScreen.SftpFiles && previousScreen is AppScreen.Terminal -> previousScreen as AppScreen.Terminal
         else -> null
     }
     if (visibleTerminalScreen != null) {
@@ -652,7 +654,9 @@ fun LuminLiteApp(
                 navigateHome()
             },
             onManageQuickCommands = { navigateTo(AppScreen.QuickCommands) },
+            onOpenFileManager = { navigateTo(AppScreen.SftpFiles(terminal.connection)) },
             onFontSizeChanged = { size: Int -> terminalFontSize = size },
+            active = screen is AppScreen.Terminal,
             onConnectionReady = { connected, rememberPassword ->
                 if (rememberPassword) {
                     if (connected.credentialId.isNotBlank()) {
@@ -694,6 +698,15 @@ fun LuminLiteApp(
                 showFontSizeDialog = false
                 message = context.getString(R.string.font_size_set, it)
             },
+        )
+    }
+
+    if (screen is AppScreen.SftpFiles) {
+        val filesScreen = screen as AppScreen.SftpFiles
+        SftpFileManagerScreen(
+            store = store,
+            conn = filesScreen.connection.withCredential(credentials),
+            onBack = { navigateBack(AppScreen.Home) },
         )
     }
 
@@ -1019,6 +1032,7 @@ fun LuminLiteApp(
             },
             onExpandAll = { collapsedGroups.clear() },
             onConnect = { conn -> navigateTo(AppScreen.Terminal(conn, null)) },
+            onOpenFiles = { conn -> navigateTo(AppScreen.SftpFiles(conn)) },
             onEdit = { conn -> navigateTo(AppScreen.ConnectionEdit(conn)) },
             // 与 PC 一致：克隆预填全部字段，id 置空走新增
             onClone = { conn -> navigateTo(AppScreen.ConnectionEdit(conn.copy(id = ""))) },

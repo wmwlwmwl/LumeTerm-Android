@@ -26,6 +26,8 @@ import androidx.core.view.WindowCompat
 
 private const val SKIP_STARTUP_SYNC = "skip_startup_sync"
 
+private var crashHandlerInstalled = false
+
 class MainActivity : ComponentActivity() {
     private val requestedSessionIdState = mutableStateOf<String?>(null)
     private var onVolumeKeyAdjustFontSize: ((Boolean) -> Boolean)? = null
@@ -60,6 +62,14 @@ class MainActivity : ComponentActivity() {
         val store = LocalStore(this)
         AppLog.init(this, loggingEnabled = store.loadAppLogEnabled())
         AppLog.i("Main", "onCreate sdk=${Build.VERSION.SDK_INT} log=${store.loadAppLogEnabled()}")
+        if (!crashHandlerInstalled) {
+            crashHandlerInstalled = true
+            val previous = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                AppLog.crash("Crash", "uncaught in ${thread.name}", throwable)
+                previous?.uncaughtException(thread, throwable)
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10)
         }

@@ -47,6 +47,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -54,7 +55,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import java.util.ConcurrentModificationException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
@@ -62,7 +62,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: String?, quickCommandsRaw: String, onBack: () -> Unit, onManageQuickCommands: () -> Unit = {}, onFontSizeChanged: (Int) -> Unit = {}, onConnectionReady: (Connection, Boolean) -> Unit = { _, _ -> }) {
+fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: String?, quickCommandsRaw: String, onBack: () -> Unit, onManageQuickCommands: () -> Unit = {}, onOpenFileManager: () -> Unit = {}, onFontSizeChanged: (Int) -> Unit = {}, onConnectionReady: (Connection, Boolean) -> Unit = { _, _ -> }, active: Boolean = true) {
     var sshConn by remember(conn.id) { mutableStateOf(conn) }
     var pendingRememberPassword by remember(conn.id) { mutableStateOf(false) }
     var retryNonce by remember(conn.id) { mutableStateOf(0) }
@@ -85,7 +85,11 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     stateRef.shell = shell
     stateRef.terminal = terminal
     val cachedFontSize = remember { mutableStateOf(store.loadTerminalFontSize()) }
-    DisposableEffect(Unit) {
+    DisposableEffect(active) {
+        if (!active) {
+            activity?.setVolumeKeyFontSizeCallback(null)
+            return@DisposableEffect onDispose {}
+        }
         activity?.setVolumeKeyFontSizeCallback { increase ->
             if (stateRef.shell?.isConnected != true || stateRef.terminal == null) {
                 return@setVolumeKeyFontSizeCallback false
@@ -156,6 +160,13 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     var lastLoggedLocalRows by remember { mutableStateOf(0) }
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    LaunchedEffect(active) {
+        if (!active) {
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }
+    }
     val scope = rememberCoroutineScope()
     // 多行输入的逐行发送协程句柄：新多行输入/退出页面时取消，防陈旧分片后发
     var pacedPasteJob by remember(conn.id) { mutableStateOf<Job?>(null) }
@@ -302,45 +313,20 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             }
         }
     }
-    suspend fun confirmHostKey(info: HostKeyConfirm): HostKeyAction = withContext(Dispatchers.Main) {
-        val result = CompletableDeferred<HostKeyAction>()
-        val message = buildString {
-            append(context.getString(if (info.changed) R.string.host_key_changed_prompt else R.string.host_key_first_prompt))
-            append("\n\n${context.getString(R.string.host_and_port, info.host, info.port)}")
-            append("\n\n${context.getString(R.string.key_fingerprint, info.fingerprint)}")
-            append("\n\n${context.getString(R.string.host_key_accept_hint)}")
-        }
-        fun cancelNow() {
+    suspend fun confirmHostKey(info: HostKeyConfirm): HostKeyAction = confirmHostKeyDialog(
+        context = context,
+        info = info,
+        trackDialog = ::trackDialog,
+        onDialogDismissed = { activeDialogs.remove(it) },
+        onCancel = {
             closingPage = true
             shell?.close()
             shell = null
             shellReady = false
             connecting = false
-            if (!result.isCompleted) result.complete(HostKeyAction.Cancel)
             onBack()
-        }
-        // 页面 dispose 只 dismiss 时也要 complete，避免握手 runBlocking 挂死
-        fun completeIfPending(action: HostKeyAction) {
-            if (!result.isCompleted) result.complete(action)
-        }
-        trackDialog(
-            AlertDialog.Builder(context)
-                .setTitle(context.getString(R.string.host_key_confirmation))
-                .setMessage(message)
-                .setNegativeButton(context.getString(R.string.cancel)) { _, _ -> cancelNow() }
-                .setNeutralButton(context.getString(R.string.accept_once)) { _, _ -> completeIfPending(HostKeyAction.AcceptOnce) }
-                .setPositiveButton(context.getString(R.string.accept_and_save)) { _, _ -> completeIfPending(HostKeyAction.AcceptAndSave) }
-                .show()
-        ).apply {
-            setCanceledOnTouchOutside(false)
-            setOnCancelListener { cancelNow() }
-            setOnDismissListener {
-                activeDialogs.remove(this)
-                completeIfPending(HostKeyAction.Cancel)
-            }
-        }
-        result.await()
-    }
+        },
+    )
 
     val showConnectionFailedPrompt = { errorText: String ->
         var handled = false
@@ -374,16 +360,19 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
         }
     }
     val showKeyboardFromTerminal = {
-        // 连接中/未就绪：点终端是误触，不要弹输入法
-        // 已就绪后意外断开：shellReady 仍为 true，可弹键盘回车重连
-        if (!shellReady || connecting) {
-            AppLog.d("Term", "ignore terminal tap: ready=$shellReady connecting=$connecting")
-        } else {
-            if (System.currentTimeMillis() >= ignoreTerminalTapUntil) {
-                showShortcutBar = !showShortcutBar
+        // 被文件管理等页面覆盖时，隐藏终端不接收输入
+        if (active) {
+            // 连接中/未就绪：点终端是误触，不要弹输入法
+            // 已就绪后意外断开：shellReady 仍为 true，可弹键盘回车重连
+            if (!shellReady || connecting) {
+                AppLog.d("Term", "ignore terminal tap: ready=$shellReady connecting=$connecting")
+            } else {
+                if (System.currentTimeMillis() >= ignoreTerminalTapUntil) {
+                    showShortcutBar = !showShortcutBar
+                }
+                focusRequester.requestFocus()
+                keyboard?.show()
             }
-            focusRequester.requestFocus()
-            keyboard?.show()
         }
     }
     /** 本地尺寸变化 → 通知远端 WINCH（内部防抖，见 SshShellSession.resize）。 */
@@ -764,6 +753,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             )
             BasicTextField(
                 value = keyboardText,
+                enabled = active,
                 onValueChange = { newValue ->
                     val oldText = keyboardText.text
                     // 粘滞 CTRL 亮时不等 IME 组词：拿到单字符立刻转控制符发出（nano ^O/^X 等）
@@ -844,6 +834,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                 onToggleCtrlMode = { ctrlMode = !ctrlMode },
                 onToggleInputBar = { val next = !showInputBar; showInputBar = next; store.saveShowInputBar(next) },
                 onOpenQuickCommands = { openQuickCommands() },
+                onOpenFileManager = onOpenFileManager,
             )
         }
     }

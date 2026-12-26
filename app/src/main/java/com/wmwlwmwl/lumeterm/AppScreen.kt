@@ -11,4 +11,5 @@ sealed interface AppScreen {
     /** null = 新增；非 null = 编辑该服务器 */
     data class ConnectionEdit(val connection: Connection?) : AppScreen
     data class Terminal(val connection: Connection, val backgroundSessionId: String?) : AppScreen
+    data class SftpFiles(val connection: Connection) : AppScreen
 }

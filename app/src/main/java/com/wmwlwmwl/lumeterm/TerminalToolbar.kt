@@ -42,6 +42,7 @@ fun TerminalToolbar(
     onToggleCtrlMode: () -> Unit,
     onToggleInputBar: () -> Unit,
     onOpenQuickCommands: () -> Unit,
+    onOpenFileManager: () -> Unit = {},
 ) {
     Column {
         if (showShortcutBar) {
@@ -54,6 +55,7 @@ fun TerminalToolbar(
             ) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     TerminalShortcut(stringResource(R.string.terminal_command), Modifier.weight(1f)) { onOpenQuickCommands() }
+                    TerminalShortcut(stringResource(R.string.sftp_files_short), Modifier.weight(1f)) { onOpenFileManager() }
                     TerminalShortcut("ESC", Modifier.weight(1f)) { onShortcut("") }
                     TerminalShortcut("TAB", Modifier.weight(1f)) { onShortcut("\t") }
                     TerminalShortcut("↑", Modifier.weight(1f)) { onShortcut("[A") }

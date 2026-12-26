@@ -44,6 +44,7 @@ fun CompactConnectionRow(
     onEdit: () -> Unit,
     onClone: () -> Unit,
     onDelete: () -> Unit,
+    onOpenFiles: () -> Unit = {},
     credentials: List<Credential> = emptyList(),
     hideSensitive: Boolean = false,
     dragHandleModifier: Modifier = Modifier,
@@ -108,6 +109,7 @@ fun CompactConnectionRow(
                         // 私钥认证时隐藏，避免「显示却必失败」和暴露遗留密码
                         val isPasswordAuth = effective.authMethod == "password"
                         DropdownMenuItem(text = { Text(stringResource(R.string.connect)) }, onClick = { showMenu = false; onConnect() })
+                        DropdownMenuItem(text = { Text(stringResource(R.string.sftp_file_manager)) }, onClick = { showMenu = false; onOpenFiles() })
                         DropdownMenuItem(text = { Text(stringResource(R.string.edit)) }, onClick = { showMenu = false; onEdit() })
                         DropdownMenuItem(text = { Text(stringResource(R.string.clone)) }, onClick = { showMenu = false; onClone() })
                         DropdownMenuItem(text = { Text(stringResource(R.string.copy_ip)) }, onClick = { showMenu = false; copyText(conn.host) })
