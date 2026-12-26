@@ -226,7 +226,7 @@ fun writeLocalTextFile(file: File, bytes: ByteArray, expectedState: LocalTargetS
         )
         committed = true
     } catch (e: StagingKeptException) {
-        keepTemp = target.exists()
+        keepTemp = true
         throw e
     } finally {
         if (!committed && !keepTemp) LocalFileTree.deleteTempIfOwned(opened.file, opened.fileKey)

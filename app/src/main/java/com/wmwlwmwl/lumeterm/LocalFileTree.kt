@@ -595,10 +595,13 @@ object LocalFileTree {
                 (current.st_mode and OsConstants.S_IFMT) == OsConstants.S_IFREG &&
                 current.st_dev == createdStat.st_dev && current.st_ino == createdStat.st_ino
             runCatching { Os.close(pin) }
-            deleteTemp(temp, expectedKey)
             if (!stillOurs) {
-                throw IOException("目标在写入期间被替换，已取消提交：${target.name}")
+                throw PartialCommitException(
+                    "目标在写入期间被替换或删除，已保留暂存文件 ${temp.name}，请核对后手动处理：${target.name}",
+                    IOException("目标身份复核失败"),
+                )
             }
+            deleteTemp(temp, expectedKey)
             return
         }
         try {

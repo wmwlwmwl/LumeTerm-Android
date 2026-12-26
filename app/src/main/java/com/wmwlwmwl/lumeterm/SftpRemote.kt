@@ -352,16 +352,32 @@ class SftpRemote(
             val commitId = markPendingCommitBlocking(newPath, PENDING_SIDE_REMOTE)
             try {
                 ch.mkdir(newPath)
-            } catch (e: SftpException) {
-                removePendingCommit(commitId)
-                if (lstatOrNull(ch, newPath) != null) throw IOException("已存在同名文件或文件夹：$newName", e)
-                throw e
+            } catch (e: Exception) {
+                if (isServerRejection(e)) {
+                    removePendingCommit(commitId)
+                    if (runCatching { lstatOrNull(ch, newPath) }.getOrNull() != null) {
+                        throw IOException("已存在同名文件或文件夹：$newName", e)
+                    }
+                    throw e
+                }
+                LocalStore.clearPendingCommitActive(commitId)
+                throw IOException("创建占位目录结果未知，新名称可能已创建，请核对：$newName", e)
+            }
+            val placeholderAttrs = try {
+                lstatOrNull(ch, newPath) ?: throw IOException("无法确认占位目录，已取消重命名，请核对：$newName")
+            } catch (e: Exception) {
+                LocalStore.clearPendingCommitActive(commitId)
+                throw IOException("无法确认占位目录，已取消重命名，请核对：$newName", e)
             }
             try {
                 ch.rename(quoteRemotePath(oldPath), quoteRemotePath(newPath))
             } catch (e: Exception) {
                 if (isServerRejection(e)) {
-                    if (runCatching { ch.rmdir(quoteRemotePath(newPath)) }.isSuccess) {
+                    // shortcut: SFTP v3 无 inode，只能比较占位目录属性；同秒同权限替换仍可能误删，升级需服务端原子不替换重命名或目录句柄
+                    val current = runCatching { lstatOrNull(ch, newPath) }.getOrNull()
+                    if (current != null && sameDirectoryPlaceholder(current, placeholderAttrs) &&
+                        runCatching { ch.rmdir(quoteRemotePath(newPath)) }.isSuccess
+                    ) {
                         removePendingCommit(commitId)
                     } else {
                         LocalStore.clearPendingCommitActive(commitId)
@@ -685,6 +701,10 @@ class SftpRemote(
             throw IOException(message, e)
         }
     }
+
+    private fun sameDirectoryPlaceholder(a: SftpATTRS, b: SftpATTRS): Boolean =
+        a.isDir && b.isDir && a.permissions == b.permissions && a.getUId() == b.getUId() &&
+            a.getGId() == b.getGId() && a.mTime == b.mTime && a.size == b.size
 
     private fun sameFileState(a: SftpATTRS?, b: SftpATTRS?): Boolean {
         if (a == null || b == null) return a == null && b == null
