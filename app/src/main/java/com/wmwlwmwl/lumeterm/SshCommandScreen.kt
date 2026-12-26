@@ -120,6 +120,11 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     val outputHistory = remember(conn.id) { TranscriptBuffer() }
     val connectDetails = remember(conn.id) { mutableStateListOf<String>() }
     var connectLogVersion by remember(conn.id) { mutableStateOf(0) }
+    fun appendConnectDetail(detail: String) {
+        while (connectDetails.size >= 200) connectDetails.removeAt(0)
+        connectDetails.add(detail)
+        connectLogVersion++
+    }
     var detachedToBackground by remember(conn.id) { mutableStateOf(false) }
     var restoredBackgroundSessionId by remember(conn.id) { mutableStateOf<String?>(null) }
     var connecting by remember { mutableStateOf(false) }
@@ -601,15 +606,11 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             // 从一开始就用 applicationContext，避免会话在前台异常路径也钉住 Activity
             resolveText = { id, args -> appContext.getString(id, *args) },
             onStatus = { detail ->
-                AppLog.i("Term", "status $detail")
+                // 原始 JSch 诊断只进连接页日志，不写入可分享的持久 AppLog
                 // SnapshotStateList 只能在主线程改；页面已 dispose 时绝不再写
                 if (pageAlive.get() && !closingPage) {
                     scope.launch(Dispatchers.Main.immediate) {
-                        if (pageAlive.get() && !closingPage) {
-                            while (connectDetails.size >= 200) connectDetails.removeAt(0)
-                            connectDetails.add(detail)
-                            connectLogVersion++
-                        }
+                        if (pageAlive.get() && !closingPage) appendConnectDetail(detail)
                     }
                 }
             },
@@ -671,10 +672,10 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                             rawErrorText.contains("认证失败")
                         )
                     if (isAuthFailure) {
-                        connectDetails.add(context.getString(R.string.auth_failed_retry_password))
+                        appendConnectDetail(context.getString(R.string.auth_failed_retry_password))
                         showAuthFailedPrompt()
                     } else {
-                        connectDetails.add(
+                        appendConnectDetail(
                             context.getString(
                                 R.string.connection_failed_detail,
                                 errorText.ifBlank { context.getString(R.string.unknown) },

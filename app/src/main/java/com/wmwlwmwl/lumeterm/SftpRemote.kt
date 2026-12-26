@@ -135,6 +135,10 @@ class SftpRemote(
         }
     }
 
+    fun isConnected(): Boolean = synchronized(lifecycleLock) {
+        !closed.get() && channel?.isConnected == true && session?.isConnected == true
+    }
+
     private suspend fun <T> withChannel(block: (ChannelSftp) -> T): T = withContext(Dispatchers.IO) {
         mutex.withLock {
             val ch = channel

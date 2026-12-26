@@ -264,6 +264,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     var hasLocalPermission by remember { mutableStateOf(hasLocalStoragePermission(context)) }
     var localRoot by remember { mutableStateOf<File?>(null) }
     var localPath by remember { mutableStateOf("") }
+    var localRetryPath by remember { mutableStateOf<String?>(null) }
     var localEntries by remember { mutableStateOf<List<LocalEntry>>(emptyList()) }
     var localLoading by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
@@ -278,6 +279,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     var newEntryPane by remember { mutableStateOf<Pane?>(null) }
     var newEntryTarget by remember { mutableStateOf<Pair<Pane, NewEntryType>?>(null) }
     var pendingOverwrite by remember { mutableStateOf<OverwritePrompt?>(null) }
+    var pendingDestinationConfirm by remember { mutableStateOf<(() -> Unit)?>(null) }
     var showLeaveConfirm by remember { mutableStateOf(false) }
     var leaving by remember { mutableStateOf(false) }
     var pendingCommitNotice by remember(conn.id) { mutableStateOf<List<PendingNoticeItem>?>(null) }
@@ -327,6 +329,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
 
     suspend fun loadLocal(path: String) {
         val seq = localLoadSeq.incrementAndGet()
+        localRetryPath = path
         localLoading = true
         localError = null
         try {
@@ -334,6 +337,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             if (seq != localLoadSeq.get()) return
             localEntries = entries
             localPath = path
+            localRetryPath = null
             selectedLocalPaths = emptySet()
         } catch (e: CancellationException) {
             throw e
@@ -423,7 +427,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         if (!connected || activeTransfer != null) return
         scope.launch {
             loadRemote(remoteRetryPath ?: remotePath)
-            if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localPath)
+            if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localRetryPath ?: localPath)
         }
     }
 
@@ -794,8 +798,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 }
             }
         }
-        scope.launch {
-            val precheck = try {
+        val startPrecheck: () -> Unit = {
+            scope.launch {
+                val precheck = try {
                 val existing = targets.mapNotNull { (entry, path) -> r.lstat(path)?.let { Triple(entry, path, it) } }
                 val states = existing.mapNotNull { (_, path, stat) ->
                     if (stat.isLink || stat.isDir) {
@@ -833,6 +838,12 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             } else {
                 proceed()
             }
+            }
+        }
+        if (paneLayout != PaneLayout.Both) {
+            pendingDestinationConfirm = { startPrecheck() }
+        } else {
+            startPrecheck()
         }
     }
 
@@ -893,8 +904,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 }
             }
         }
-        scope.launch {
-            val existing = withContext(Dispatchers.IO) {
+        val startPrecheck: () -> Unit = {
+            scope.launch {
+                val existing = withContext(Dispatchers.IO) {
                 entries.mapNotNull { entry ->
                     runCatching { LocalFileTree.findChild(targetDir, entry.name) }.getOrNull()?.let { entry to it }
                 }
@@ -915,6 +927,12 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             } else {
                 proceed()
             }
+            }
+        }
+        if (paneLayout != PaneLayout.Both) {
+            pendingDestinationConfirm = { startPrecheck() }
+        } else {
+            startPrecheck()
         }
     }
 
@@ -1192,13 +1210,19 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 LuminChoiceChip(
                     label = stringResource(R.string.sftp_local),
                     selected = paneLayout == PaneLayout.Local,
-                    onClick = { paneLayout = PaneLayout.Local },
+                    onClick = {
+                        paneLayout = PaneLayout.Local
+                        selectedRemoteNames = emptySet()
+                    },
                     modifier = Modifier.weight(1f),
                 )
                 LuminChoiceChip(
                     label = stringResource(R.string.sftp_remote),
                     selected = paneLayout == PaneLayout.Remote,
-                    onClick = { paneLayout = PaneLayout.Remote },
+                    onClick = {
+                        paneLayout = PaneLayout.Remote
+                        selectedLocalPaths = emptySet()
+                    },
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -1236,7 +1260,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             error = localError,
                             empty = localEntries.isEmpty(),
                             modifier = Modifier.fillMaxWidth().weight(1f),
-                            onRetry = { if (localPath.isNotBlank()) scope.launch { loadLocal(localPath) } },
+                            onRetry = {
+                                val retryPath = localRetryPath ?: localPath
+                                if (retryPath.isNotBlank()) scope.launch { loadLocal(retryPath) }
+                            },
                         ) {
                             LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 items(localEntries, key = { it.path }) { entry ->
@@ -1301,7 +1328,31 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         modifier = Modifier.fillMaxWidth().weight(1f),
                         onRetry = {
                             val retryPath = remoteRetryPath ?: remotePath
-                            if (retryPath.isNotBlank()) scope.launch { loadRemote(retryPath) }
+                            if (retryPath.isNotBlank()) scope.launch {
+                                val r = remote ?: return@launch
+                                if (!r.isConnected()) {
+                                    connecting = true
+                                    connected = false
+                                    connectError = null
+                                    try {
+                                        r.connect()
+                                        connected = true
+                                        val remoteIdentity = r.pendingIdentity()
+                                        pendingCommitNotice = pendingNoticeItems(remoteIdentity).ifEmpty { null }
+                                    } catch (e: HostKeyRejectedException) {
+                                        leave()
+                                        return@launch
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        connectError = context.userErrorText(e)
+                                        return@launch
+                                    } finally {
+                                        connecting = false
+                                    }
+                                }
+                                loadRemote(retryPath)
+                            }
                         },
                     ) {
                         LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1772,6 +1823,23 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             onConfirm = {
                 pendingOverwrite = null
                 prompt.proceed()
+            },
+        )
+    }
+
+    pendingDestinationConfirm?.let { confirm ->
+        val uploading = paneLayout == PaneLayout.Local
+        ActionConfirmDialog(
+            title = stringResource(if (uploading) R.string.sftp_upload else R.string.sftp_download),
+            text = stringResource(
+                if (uploading) R.string.sftp_confirm_upload_destination else R.string.sftp_confirm_download_destination,
+                if (uploading) remotePath.ifBlank { "/" } else localPath,
+            ),
+            confirmLabel = stringResource(R.string.sftp_continue),
+            onCancel = { pendingDestinationConfirm = null },
+            onConfirm = {
+                pendingDestinationConfirm = null
+                confirm()
             },
         )
     }
