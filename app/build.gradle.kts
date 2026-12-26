@@ -135,7 +135,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
     implementation("sh.calvin.reorderable:reorderable-android:3.1.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.1")
     // JSch 2.x 的 ed25519/ed448/X25519 在 Android（java.version=0，<15）走 com.jcraft.jsch.bc.* 路径，必须显式引入 BC
     implementation("org.bouncycastle:bcprov-jdk18on:1.79")
     implementation("com.github.mwiede:jsch:2.28.7")
