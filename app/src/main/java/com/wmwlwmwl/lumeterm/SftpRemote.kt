@@ -22,6 +22,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 import java.util.Vector
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class RemoteEntry(
@@ -77,6 +78,7 @@ class SftpRemote(
     private val lifecycleLock = Any()
     private val closed = AtomicBoolean(false)
     @Volatile private var remotePendingIdentity = pendingCommitIdentity(conn, null)
+    private val pendingCommitIdentities = ConcurrentHashMap<String, String>()
 
     fun pendingIdentity(): String = remotePendingIdentity
 
@@ -929,6 +931,7 @@ class SftpRemote(
             runCatching { store.removePendingCommit(identity, id) }
             throw IOException("无法记录待确认提交，已取消操作")
         }
+        pendingCommitIdentities[id] = identity
         return id
     }
 
@@ -949,9 +952,11 @@ class SftpRemote(
         updatePendingCommit(commitId, target, note = note)
 
     private fun removePendingCommit(commitId: String): Boolean {
+        val recorded = pendingCommitIdentities.remove(commitId)
         val local = runCatching { store.removePendingCommit(PENDING_LOCAL_IDENTITY, commitId) }.getOrDefault(false)
         val remote = runCatching { store.removePendingCommit(remotePendingIdentity, commitId) }.getOrDefault(false)
-        return local && remote
+        val recordedRemoved = recorded?.let { runCatching { store.removePendingCommit(it, commitId) }.getOrDefault(false) } ?: true
+        return local && remote && recordedRemoved
     }
 
     /** 提交前把暂存文件的所有者、所属组与权限恢复为目标文件的值；仅修改不一致的字段，任一步失败都中止提交 */

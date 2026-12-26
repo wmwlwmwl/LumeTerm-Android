@@ -179,6 +179,8 @@ private data class OverwritePrompt(
 
 private data class PendingNoticeItem(val identity: String, val commit: PendingCommit, val otherHostKey: Boolean = false)
 
+private data class DestinationConfirm(val uploading: Boolean, val destination: String, val proceed: () -> Unit)
+
 private class TransferProgress {
     val done = AtomicLong(0)
     val total = AtomicLong(0)
@@ -279,7 +281,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     var newEntryPane by remember { mutableStateOf<Pane?>(null) }
     var newEntryTarget by remember { mutableStateOf<Pair<Pane, NewEntryType>?>(null) }
     var pendingOverwrite by remember { mutableStateOf<OverwritePrompt?>(null) }
-    var pendingDestinationConfirm by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingDestinationConfirm by remember { mutableStateOf<DestinationConfirm?>(null) }
     var showLeaveConfirm by remember { mutableStateOf(false) }
     var leaving by remember { mutableStateOf(false) }
     var pendingCommitNotice by remember(conn.id) { mutableStateOf<List<PendingNoticeItem>?>(null) }
@@ -745,7 +747,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             return
         }
         AppLog.i("SFTP", "uploadSelected count=${entries.size}")
-        val targets = entries.map { it to joinRemotePath(remotePath, sanitizeRemoteChildName(it.name)) }
+        val uploadDir = remotePath
+        val targets = entries.map { it to joinRemotePath(uploadDir, sanitizeRemoteChildName(it.name)) }
         val duplicate = targets.groupBy { it.second }.entries.firstOrNull { it.value.size > 1 }
         if (duplicate != null) {
             message = context.getString(
@@ -841,7 +844,11 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             }
         }
         if (paneLayout != PaneLayout.Both) {
-            pendingDestinationConfirm = { startPrecheck() }
+            pendingDestinationConfirm = DestinationConfirm(
+                uploading = true,
+                destination = uploadDir.ifBlank { "/" },
+                proceed = { startPrecheck() },
+            )
         } else {
             startPrecheck()
         }
@@ -865,7 +872,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         }
         AppLog.i("SFTP", "downloadSelected count=${entries.size}")
         val sourceDir = remotePath
-        val targetDir = File(localPath)
+        val downloadDir = localPath
+        val targetDir = File(downloadDir)
         if (Files.isSymbolicLink(targetDir.toPath())) {
             message = context.getString(R.string.sftp_symlink_dir_unsupported)
             return
@@ -930,7 +938,11 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             }
         }
         if (paneLayout != PaneLayout.Both) {
-            pendingDestinationConfirm = { startPrecheck() }
+            pendingDestinationConfirm = DestinationConfirm(
+                uploading = false,
+                destination = downloadDir,
+                proceed = { startPrecheck() },
+            )
         } else {
             startPrecheck()
         }
@@ -1326,33 +1338,37 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         error = remoteError,
                         empty = remoteEntries.isEmpty(),
                         modifier = Modifier.fillMaxWidth().weight(1f),
-                        onRetry = {
-                            val retryPath = remoteRetryPath ?: remotePath
-                            if (retryPath.isNotBlank()) scope.launch {
-                                val r = remote ?: return@launch
-                                if (!r.isConnected()) {
-                                    connecting = true
-                                    connected = false
-                                    connectError = null
-                                    try {
-                                        r.connect()
-                                        connected = true
-                                        val remoteIdentity = r.pendingIdentity()
-                                        pendingCommitNotice = pendingNoticeItems(remoteIdentity).ifEmpty { null }
-                                    } catch (e: HostKeyRejectedException) {
-                                        leave()
-                                        return@launch
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        connectError = context.userErrorText(e)
-                                        return@launch
-                                    } finally {
-                                        connecting = false
+                        onRetry = if (activeTransfer == null) {
+                            {
+                                val retryPath = remoteRetryPath ?: remotePath
+                                if (retryPath.isNotBlank()) scope.launch {
+                                    val r = remote ?: return@launch
+                                    if (!r.isConnected()) {
+                                        connecting = true
+                                        connected = false
+                                        connectError = null
+                                        try {
+                                            r.connect()
+                                            connected = true
+                                            val remoteIdentity = r.pendingIdentity()
+                                            pendingCommitNotice = pendingNoticeItems(remoteIdentity).ifEmpty { null }
+                                        } catch (e: HostKeyRejectedException) {
+                                            leave()
+                                            return@launch
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            connectError = context.userErrorText(e)
+                                            return@launch
+                                        } finally {
+                                            connecting = false
+                                        }
                                     }
+                                    loadRemote(retryPath)
                                 }
-                                loadRemote(retryPath)
                             }
+                        } else {
+                            null
                         },
                     ) {
                         LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1828,18 +1844,17 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
 
     pendingDestinationConfirm?.let { confirm ->
-        val uploading = paneLayout == PaneLayout.Local
         ActionConfirmDialog(
-            title = stringResource(if (uploading) R.string.sftp_upload else R.string.sftp_download),
+            title = stringResource(if (confirm.uploading) R.string.sftp_upload else R.string.sftp_download),
             text = stringResource(
-                if (uploading) R.string.sftp_confirm_upload_destination else R.string.sftp_confirm_download_destination,
-                if (uploading) remotePath.ifBlank { "/" } else localPath,
+                if (confirm.uploading) R.string.sftp_confirm_upload_destination else R.string.sftp_confirm_download_destination,
+                confirm.destination,
             ),
             confirmLabel = stringResource(R.string.sftp_continue),
             onCancel = { pendingDestinationConfirm = null },
             onConfirm = {
                 pendingDestinationConfirm = null
-                confirm()
+                confirm.proceed()
             },
         )
     }
