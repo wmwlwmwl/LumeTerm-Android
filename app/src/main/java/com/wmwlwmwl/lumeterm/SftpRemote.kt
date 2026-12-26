@@ -952,10 +952,11 @@ class SftpRemote(
         updatePendingCommit(commitId, target, note = note)
 
     private fun removePendingCommit(commitId: String): Boolean {
-        val recorded = pendingCommitIdentities.remove(commitId)
+        val recorded = pendingCommitIdentities[commitId]
         val local = runCatching { store.removePendingCommit(PENDING_LOCAL_IDENTITY, commitId) }.getOrDefault(false)
         val remote = runCatching { store.removePendingCommit(remotePendingIdentity, commitId) }.getOrDefault(false)
         val recordedRemoved = recorded?.let { runCatching { store.removePendingCommit(it, commitId) }.getOrDefault(false) } ?: true
+        if (recorded != null && recordedRemoved) pendingCommitIdentities.remove(commitId, recorded)
         return local && remote && recordedRemoved
     }
 

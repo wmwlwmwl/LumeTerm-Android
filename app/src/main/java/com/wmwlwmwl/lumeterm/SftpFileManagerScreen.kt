@@ -237,6 +237,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
     val transferRef = remember { AtomicReference<TransferProgress?>(null) }
     var activeTransfer by remember { mutableStateOf<TransferProgress?>(null) }
+    var transferPreparing by remember { mutableStateOf(false) }
     var transferName by remember { mutableStateOf("") }
     var transferUploading by remember { mutableStateOf(true) }
     var transferTick by remember { mutableStateOf(0L) }
@@ -257,6 +258,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
 
     var remotePath by remember(conn.id) { mutableStateOf("") }
     var remoteRetryPath by remember(conn.id) { mutableStateOf<String?>(null) }
+    val remoteLoadSeq = remember { AtomicInteger(0) }
     var remoteEntries by remember(conn.id) { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     var remoteLoading by remember(conn.id) { mutableStateOf(false) }
     var remoteError by remember(conn.id) { mutableStateOf<String?>(null) }
@@ -311,11 +313,13 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
 
     suspend fun loadRemote(path: String) {
         val r = remote ?: return
+        val seq = remoteLoadSeq.incrementAndGet()
         remoteRetryPath = path
         remoteLoading = true
         remoteError = null
         try {
             val entries = r.list(path)
+            if (seq != remoteLoadSeq.get()) return
             remoteEntries = entries
             remotePath = path
             remoteRetryPath = null
@@ -323,9 +327,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            remoteError = context.userErrorText(e)
+            if (seq == remoteLoadSeq.get()) remoteError = context.userErrorText(e)
         } finally {
-            remoteLoading = false
+            if (seq == remoteLoadSeq.get()) remoteLoading = false
         }
     }
 
@@ -802,45 +806,50 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             }
         }
         val startPrecheck: () -> Unit = {
+            transferPreparing = true
             scope.launch {
-                val precheck = try {
-                val existing = targets.mapNotNull { (entry, path) -> r.lstat(path)?.let { Triple(entry, path, it) } }
-                val states = existing.mapNotNull { (_, path, stat) ->
-                    if (stat.isLink || stat.isDir) {
-                        null
-                    } else {
-                        r.targetState(path, cancelled = { !scope.isActive }, bestEffortHash = true)?.let { path to it }
+                try {
+                    val precheck = try {
+                        val existing = targets.mapNotNull { (entry, path) -> r.lstat(path)?.let { Triple(entry, path, it) } }
+                        val states = existing.mapNotNull { (_, path, stat) ->
+                            if (stat.isLink || stat.isDir) {
+                                null
+                            } else {
+                                r.targetState(path, cancelled = { !scope.isActive }, bestEffortHash = true)?.let { path to it }
+                            }
+                        }.toMap()
+                        existing to states
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        message = context.getString(R.string.sftp_operation_failed, context.userErrorText(e))
+                        return@launch
                     }
-                }.toMap()
-                existing to states
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                message = context.getString(R.string.sftp_operation_failed, context.userErrorText(e))
-                return@launch
-            }
-            val existing = precheck.first
-            val linkTarget = existing.firstOrNull { it.third.isLink }
-            if (linkTarget != null) {
-                message = context.getString(
-                    R.string.sftp_operation_failed,
-                    "目标是符号链接，已拒绝覆盖：${linkTarget.first.name}",
-                )
-                return@launch
-            }
-            existingTargets = existing.map { it.second }.toSet()
-            existingStates = precheck.second
-            if (existing.isNotEmpty()) {
-                pendingOverwrite = OverwritePrompt(
-                    name = existing.first().first.name,
-                    count = existing.size,
-                    hasDir = existing.any { it.third.isDir },
-                    unverifiedCount = precheck.second.values.count { it.contentHash == null },
-                    proceed = proceed,
-                )
-            } else {
-                proceed()
-            }
+                    val existing = precheck.first
+                    val linkTarget = existing.firstOrNull { it.third.isLink }
+                    if (linkTarget != null) {
+                        message = context.getString(
+                            R.string.sftp_operation_failed,
+                            "目标是符号链接，已拒绝覆盖：${linkTarget.first.name}",
+                        )
+                        return@launch
+                    }
+                    existingTargets = existing.map { it.second }.toSet()
+                    existingStates = precheck.second
+                    if (existing.isNotEmpty()) {
+                        pendingOverwrite = OverwritePrompt(
+                            name = existing.first().first.name,
+                            count = existing.size,
+                            hasDir = existing.any { it.third.isDir },
+                            unverifiedCount = precheck.second.values.count { it.contentHash == null },
+                            proceed = proceed,
+                        )
+                    } else {
+                        proceed()
+                    }
+                } finally {
+                    transferPreparing = false
+                }
             }
         }
         if (paneLayout != PaneLayout.Both) {
@@ -913,28 +922,33 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             }
         }
         val startPrecheck: () -> Unit = {
+            transferPreparing = true
             scope.launch {
-                val existing = withContext(Dispatchers.IO) {
-                entries.mapNotNull { entry ->
-                    runCatching { LocalFileTree.findChild(targetDir, entry.name) }.getOrNull()?.let { entry to it }
+                try {
+                    val existing = withContext(Dispatchers.IO) {
+                        entries.mapNotNull { entry ->
+                            runCatching { LocalFileTree.findChild(targetDir, entry.name) }.getOrNull()?.let { entry to it }
+                        }
+                    }
+                    existingNames = existing.map { it.first.name }.toSet()
+                    existingStates = withContext(Dispatchers.IO) {
+                        existing.mapNotNull { (entry, file) ->
+                            if (entry.isDir) null else LocalFileTree.targetState(file)?.let { entry.name to it }
+                        }.toMap()
+                    }
+                    if (existing.isNotEmpty()) {
+                        pendingOverwrite = OverwritePrompt(
+                            name = existing.first().second.name,
+                            count = existing.size,
+                            hasDir = existing.any { it.second.isDirectory },
+                            proceed = proceed,
+                        )
+                    } else {
+                        proceed()
+                    }
+                } finally {
+                    transferPreparing = false
                 }
-            }
-            existingNames = existing.map { it.first.name }.toSet()
-            existingStates = withContext(Dispatchers.IO) {
-                existing.mapNotNull { (entry, file) ->
-                    if (entry.isDir) null else LocalFileTree.targetState(file)?.let { entry.name to it }
-                }.toMap()
-            }
-            if (existing.isNotEmpty()) {
-                pendingOverwrite = OverwritePrompt(
-                    name = existing.first().second.name,
-                    count = existing.size,
-                    hasDir = existing.any { it.second.isDirectory },
-                    proceed = proceed,
-                )
-            } else {
-                proceed()
-            }
             }
         }
         if (paneLayout != PaneLayout.Both) {
@@ -1338,7 +1352,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         error = remoteError,
                         empty = remoteEntries.isEmpty(),
                         modifier = Modifier.fillMaxWidth().weight(1f),
-                        onRetry = if (activeTransfer == null) {
+                        onRetry = if (activeTransfer == null && !transferPreparing) {
                             {
                                 val retryPath = remoteRetryPath ?: remotePath
                                 if (retryPath.isNotBlank()) scope.launch {
