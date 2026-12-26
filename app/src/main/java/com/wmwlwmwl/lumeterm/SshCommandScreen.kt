@@ -119,6 +119,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
     val quickCommandParamValues = remember { mutableStateListOf<String>() }
     val outputHistory = remember(conn.id) { TranscriptBuffer() }
     val connectDetails = remember(conn.id) { mutableStateListOf<String>() }
+    var connectLogVersion by remember(conn.id) { mutableStateOf(0) }
     var detachedToBackground by remember(conn.id) { mutableStateOf(false) }
     var restoredBackgroundSessionId by remember(conn.id) { mutableStateOf<String?>(null) }
     var connecting by remember { mutableStateOf(false) }
@@ -607,6 +608,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                         if (pageAlive.get() && !closingPage) {
                             while (connectDetails.size >= 200) connectDetails.removeAt(0)
                             connectDetails.add(detail)
+                            connectLogVersion++
                         }
                     }
                 }
@@ -773,6 +775,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                 enabled = active,
                 onValueChange = { newValue ->
                     val oldText = keyboardText.text
+                    val wasComposing = keyboardText.composition != null
                     // 粘滞 CTRL 亮时不等 IME 组词：拿到单字符立刻转控制符发出（nano ^O/^X 等）
                     val ctrlChar = if (ctrlMode && newValue.text.length == oldText.length + 1 && newValue.text.startsWith(oldText)) {
                         newValue.text.substring(oldText.length)
@@ -781,6 +784,14 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                     }
                     if (ctrlChar != null) {
                         safeSend(ctrlChar)
+                        keyboardText = TextFieldValue("")
+                    } else if (altMode && wasComposing && newValue.composition == null) {
+                        // ALT 等 IME 提交后再发，避免组词和提交各发一次
+                        val committed = sanitizeSoftKeyboardInput(newValue.text)
+                        if (committed.isNotEmpty()) {
+                            if ('\r' in committed || '\n' in committed) ignoreTerminalTapUntil = System.currentTimeMillis() + 300
+                            safeSend(committed.replace("\n", "\r"))
+                        }
                         keyboardText = TextFieldValue("")
                     } else if (newValue.composition != null) {
                         keyboardText = newValue
@@ -836,7 +847,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                         }
                     },
             )
-            ConnectStatusBar(connecting || connectionPromptOpen || !shellReady, conn, connectDetails, onCancel = { closeConnectionPage() })
+            ConnectStatusBar(connecting || connectionPromptOpen || !shellReady, conn, connectDetails, onCancel = { closeConnectionPage() }, logVersion = connectLogVersion)
         }
         if (shellReady && !connectionPromptOpen) {
             TerminalToolbar(
@@ -848,8 +859,10 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                 fnMode = fnMode,
                 onCommandChange = { command = it },
                 onSendPrompt = { sendPromptCommand() },
-                // 快捷键自带控制符/转义序列，不经粘滞 CTRL/ALT（避免被白吃）
-                onShortcut = { key -> sendToShell(key) },
+                // 可打印符号走粘滞 CTRL/ALT；控制符和转义序列直发，避免被白吃
+                onShortcut = { key ->
+                    if (key.length == 1 && key[0] >= ' ') safeSend(key) else sendToShell(key)
+                },
                 onToggleCtrlMode = {
                     ctrlMode = !ctrlMode
                     if (ctrlMode) altMode = false

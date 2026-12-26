@@ -254,6 +254,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     var retryNonce by remember(conn.id) { mutableStateOf(0) }
 
     var remotePath by remember(conn.id) { mutableStateOf("") }
+    var remoteRetryPath by remember(conn.id) { mutableStateOf<String?>(null) }
     var remoteEntries by remember(conn.id) { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     var remoteLoading by remember(conn.id) { mutableStateOf(false) }
     var remoteError by remember(conn.id) { mutableStateOf<String?>(null) }
@@ -306,12 +307,14 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
 
     suspend fun loadRemote(path: String) {
         val r = remote ?: return
+        remoteRetryPath = path
         remoteLoading = true
         remoteError = null
         try {
             val entries = r.list(path)
             remoteEntries = entries
             remotePath = path
+            remoteRetryPath = null
             selectedRemoteNames = emptySet()
         } catch (e: CancellationException) {
             throw e
@@ -419,7 +422,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     fun refreshAll() {
         if (!connected || activeTransfer != null) return
         scope.launch {
-            loadRemote(remotePath)
+            loadRemote(remoteRetryPath ?: remotePath)
             if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localPath)
         }
     }
@@ -1296,7 +1299,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         error = remoteError,
                         empty = remoteEntries.isEmpty(),
                         modifier = Modifier.fillMaxWidth().weight(1f),
-                        onRetry = { if (remotePath.isNotBlank()) scope.launch { loadRemote(remotePath) } },
+                        onRetry = {
+                            val retryPath = remoteRetryPath ?: remotePath
+                            if (retryPath.isNotBlank()) scope.launch { loadRemote(retryPath) }
+                        },
                     ) {
                         LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             items(remoteEntries, key = { it.name }) { entry ->

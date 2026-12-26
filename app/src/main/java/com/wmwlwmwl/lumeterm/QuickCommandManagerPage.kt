@@ -397,16 +397,19 @@ fun QuickCommandManagerPage(quickCommandsRaw: String, onBack: () -> Unit, onSave
                 }
             }
             is QuickCommandNode.Folder -> {
-                val collapsed = collapsedFolders.contains(node.path)
+                val searching = searchQuery.isNotBlank()
+                val collapsed = !searching && collapsedFolders.contains(node.path)
                 Card(
                     modifier = Modifier.fillMaxWidth().padding(start = (depth * 10).dp, top = 4.dp, bottom = 4.dp).alpha(if (isDragging) 0.75f else 1f).then(dragModifier),
                     shape = LuminControlShape, colors = CardDefaults.cardColors(containerColor = LuminColors.SurfaceSunken), border = androidx.compose.foundation.BorderStroke(1.dp, LuminColors.BorderSubtle),
                 ) {
                     Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().clickable {
-                                if (collapsedFolders.contains(node.path)) collapsedFolders.remove(node.path) else collapsedFolders.add(node.path)
-                            },
+                            modifier = Modifier.fillMaxWidth().then(
+                                if (searching) Modifier else Modifier.clickable {
+                                    if (collapsedFolders.contains(node.path)) collapsedFolders.remove(node.path) else collapsedFolders.add(node.path)
+                                }
+                            ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Row(
