@@ -492,7 +492,10 @@ class SftpRemote(
                 expectedGid = originalGid
                 expectedMode = originalMode
                 if (restored) throw IOException("无法修改权限或属主属组，已恢复原状态", e)
-                throw IOException("无法修改权限或属主属组，部分修改可能已生效，请重新读取实际状态", e)
+                val actual = finalAttrs?.let {
+                    "当前 uid=${it.getUId()} gid=${it.getGId()} 权限=${(it.permissions and 0x1FF).toString(8).padStart(3, '0')}"
+                } ?: "无法读取当前状态"
+                throw IOException("无法修改权限或属主属组，部分修改可能已生效，请重新读取实际状态（$actual）", e)
             }
         } catch (e: Throwable) {
             failure = e
@@ -545,6 +548,30 @@ class SftpRemote(
                 val note = if (noted) "" else "；待确认记录说明更新失败，请按新名称核对"
                 throw IOException("创建占位目录结果未知，新名称可能已创建，请核对：$newName$note", e)
             }
+            val marker = joinRemotePath(newPath, ".lumeterm-placeholder-${randomHex(8)}")
+            try {
+                ch.put(ByteArrayInputStream(ByteArray(0)), quoteRemotePath(marker), ChannelSftp.OVERWRITE)
+            } catch (e: Exception) {
+                val noted = updatePendingCommitNote(commitId, newPath, PENDING_NOTE_PLACEHOLDER)
+                LocalStore.clearPendingCommitActive(commitId)
+                val note = if (noted) "" else "；待确认记录说明更新失败，请按新名称核对"
+                throw IOException("无法创建占位标记，已取消重命名，请核对：$newName$note", e)
+            }
+            if (runCatching { lstatOrNull(ch, marker) }.getOrNull() == null) {
+                val noted = updatePendingCommitNote(commitId, newPath, PENDING_NOTE_PLACEHOLDER)
+                LocalStore.clearPendingCommitActive(commitId)
+                val note = if (noted) "" else "；待确认记录说明更新失败，请按新名称核对"
+                throw IOException("占位目录已被替换，已取消重命名：$newName$note")
+            }
+            try {
+                ch.rm(quoteRemotePath(marker))
+            } catch (e: Exception) {
+                val noted = updatePendingCommitNote(commitId, newPath, PENDING_NOTE_PLACEHOLDER)
+                LocalStore.clearPendingCommitActive(commitId)
+                val note = if (noted) "" else "；待确认记录说明更新失败，请按新名称核对"
+                throw IOException("无法清理占位标记，已取消重命名：$newName$note", e)
+            }
+            // shortcut: SFTP v3 无原子不替换目录重命名；用随机标记确认占位归属，移除标记与 rename 之间仍有极小替换窗口，升级需服务端原子不替换重命名
             try {
                 ch.rename(quoteRemotePath(oldPath), quoteRemotePath(newPath))
             } catch (e: Exception) {
@@ -671,6 +698,7 @@ class SftpRemote(
         val monitor = progressMonitor(cancelled, onProgress)
         var stagingDir: String? = null
         var tempPath: String? = null
+        var stagingCommitId: String? = null
         var commitAttempted = false
         try {
             val created = createStagingTemp(ch, target)
@@ -678,6 +706,7 @@ class SftpRemote(
             val temp = created.second
             stagingDir = dir
             tempPath = temp
+            stagingCommitId = markPendingCommitBlocking(dir, PENDING_SIDE_REMOTE, tempPath = temp, note = PENDING_NOTE_STAGING)
             if (cancelled()) throw CancellationException("cancelled")
             openInput().use { input ->
                 ch.put(input, quoteRemotePath(temp), monitor, ChannelSftp.OVERWRITE)
@@ -709,7 +738,14 @@ class SftpRemote(
                 throw IOException("目标在传输期间发生变化，已取消上传，请重试")
             }
             if (cancelled()) throw CancellationException("cancelled")
-            val commitId = markPendingCommitBlocking(target, PENDING_SIDE_REMOTE)
+            val stagingId = stagingCommitId ?: throw IOException("无法记录待确认提交，已取消操作")
+            val commitId = if (updatePendingCommit(stagingId, target)) {
+                stagingId
+            } else {
+                removePendingCommit(stagingId)
+                markPendingCommitBlocking(target, PENDING_SIDE_REMOTE)
+            }
+            stagingCommitId = null
             if (cancelled()) {
                 removePendingCommit(commitId)
                 throw CancellationException("cancelled")
@@ -750,7 +786,13 @@ class SftpRemote(
         } catch (e: Exception) {
             val dir = stagingDir
             val temp = tempPath
-            if (dir != null && temp != null) cleanupStaging(ch, dir, temp)
+            if (dir != null && temp != null) {
+                val cleaned = cleanupStaging(ch, dir, temp)
+                val stagingId = stagingCommitId
+                if (stagingId != null) {
+                    if (cleaned) removePendingCommit(stagingId) else LocalStore.clearPendingCommitActive(stagingId)
+                }
+            }
             // 提交已发出后即使收到取消请求，也必须把结果（成功/未知/失败）交给调用方，不能改抛取消
             if (cancelled() && !commitAttempted) throw CancellationException("cancelled")
             throw e
@@ -809,9 +851,12 @@ class SftpRemote(
         return stagingDir to joinRemotePath(stagingDir, "d${randomHex(8)}")
     }
 
-    private fun cleanupStaging(ch: ChannelSftp, stagingDir: String, tempPath: String) {
-        runCatching { ch.rm(quoteRemotePath(tempPath)) }
-        runCatching { ch.rmdir(quoteRemotePath(stagingDir)) }
+    private fun cleanupStaging(ch: ChannelSftp, stagingDir: String, tempPath: String): Boolean {
+        val tempGone = runCatching { ch.rm(quoteRemotePath(tempPath)) }.isSuccess ||
+            runCatching { lstatOrNull(ch, tempPath) == null }.getOrDefault(false)
+        val dirGone = runCatching { ch.rmdir(quoteRemotePath(stagingDir)) }.isSuccess ||
+            runCatching { lstatOrNull(ch, stagingDir) == null }.getOrDefault(false)
+        return tempGone && dirGone
     }
 
     private fun chmodOrFail(ch: ChannelSftp, path: String, perms: Int, message: String) {
@@ -875,13 +920,21 @@ class SftpRemote(
         return id
     }
 
+    private fun updatePendingCommit(
+        commitId: String,
+        target: String,
+        oldPath: String = "",
+        tempPath: String = "",
+        note: String = "",
+    ): Boolean = runCatching {
+        store.updatePendingCommit(
+            remotePendingIdentity,
+            PendingCommit(commitId, PENDING_SIDE_REMOTE, target, oldPath, tempPath, note),
+        )
+    }.getOrDefault(false)
+
     private fun updatePendingCommitNote(commitId: String, target: String, note: String): Boolean =
-        runCatching {
-            store.updatePendingCommit(
-                remotePendingIdentity,
-                PendingCommit(commitId, PENDING_SIDE_REMOTE, target, note = note),
-            )
-        }.getOrDefault(false)
+        updatePendingCommit(commitId, target, note = note)
 
     private fun removePendingCommit(commitId: String): Boolean {
         val local = runCatching { store.removePendingCommit(PENDING_LOCAL_IDENTITY, commitId) }.getOrDefault(false)
@@ -1018,12 +1071,14 @@ internal fun isServerRejection(e: Exception): Boolean {
         !message.contains("session is down", ignoreCase = true)
 }
 
+class ReplaceResultUnknownException(message: String, cause: Throwable) : IOException(message, cause)
+
 /** 区分服务器明确拒绝 rename（原文件保留）与连接中断/异常响应（替换结果未知） */
 internal fun replaceFailure(e: Exception): IOException =
     if (isServerRejection(e)) {
         IOException("服务器不支持原子替换，已保留原文件", e)
     } else {
-        IOException("替换结果未知：连接中断或服务器响应异常，请重新连接后核对文件内容", e)
+        ReplaceResultUnknownException("替换结果未知：连接中断或服务器响应异常，请重新连接后核对文件内容", e)
     }
 
 internal fun parentRemotePath(path: String): String {

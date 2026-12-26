@@ -466,6 +466,8 @@ Local data is unaffected.</string>
     <string name="sftp_delete_partial">Deleted %1$d items, %2$d failed: %3$s</string>
     <string name="sftp_overwrite_title">Target already exists</string>
     <string name="sftp_overwrite_message">%1$s already exists. Continuing will overwrite files with the same name.</string>
+    <string name="sftp_overwrite_unverified_message">The existing content of %1$s cannot be read. Continuing will overwrite it without content verification.</string>
+    <string name="sftp_overwrite_unverified_message_multi">The existing content of %1$d targets cannot be read. Continuing will overwrite them without content verification.</string>
     <string name="sftp_overwrite_message_multi">%1$d targets already exist. Continuing will overwrite them.</string>
     <string name="sftp_overwrite_dir_message">%1$s already exists (including folders). Continuing will overwrite top-level files with the same name and merge folders, overwriting files with the same name inside.</string>
     <string name="sftp_overwrite_dir_message_multi">%1$d targets already exist (including folders). Continuing will overwrite top-level files with the same name and merge folders, overwriting files with the same name inside.</string>
@@ -482,6 +484,8 @@ Local data is unaffected.</string>
     <string name="sftp_pending_commit_placeholder">Folder rename was rejected; an empty placeholder folder may remain. Verify and delete it manually: %1$s</string>
     <string name="sftp_pending_commit_message_pin">The previous permission change did not finish. These temporary files may remain; verify and delete them manually: %1$s</string>
     <string name="sftp_pending_commit_pin">Temporary permission-change files may remain; verify and delete manually: %1$s</string>
+    <string name="sftp_pending_commit_message_staging">The previous upload did not finish. These staging files may remain; verify and delete them manually: %1$s</string>
+    <string name="sftp_pending_commit_staging">Upload staging files may remain; verify and delete manually: %1$s (temporary file: %2$s)</string>
     <string name="sftp_pending_commit_ack">Got it</string>
     <string name="sftp_pending_commit_local">This device</string>
     <string name="sftp_pending_commit_remote">SFTP host</string>

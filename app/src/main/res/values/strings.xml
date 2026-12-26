@@ -467,6 +467,8 @@
     <string name="sftp_delete_partial">已删除 %1$d 项，%2$d 项失败：%3$s</string>
     <string name="sftp_overwrite_title">目标已存在</string>
     <string name="sftp_overwrite_message">%1$s 已存在，继续将覆盖同名文件。</string>
+    <string name="sftp_overwrite_unverified_message">无法读取 %1$s 的现有内容，继续将覆盖且不做内容核验。</string>
+    <string name="sftp_overwrite_unverified_message_multi">有 %1$d 项目标内容无法读取，继续将覆盖且不做内容核验。</string>
     <string name="sftp_overwrite_message_multi">有 %1$d 项同名目标已存在，继续将覆盖它们。</string>
     <string name="sftp_overwrite_dir_message">%1$s 已存在（含文件夹），继续将覆盖顶层同名文件，并合并文件夹、覆盖其中的同名文件。</string>
     <string name="sftp_overwrite_dir_message_multi">有 %1$d 项同名目标已存在（含文件夹），继续将覆盖顶层同名文件，并合并文件夹、覆盖其中的同名文件。</string>
@@ -483,6 +485,8 @@
     <string name="sftp_pending_commit_placeholder">目录重命名被拒绝，空占位目录可能仍存在，请核对并手动删除：%1$s</string>
     <string name="sftp_pending_commit_message_pin">上次权限修改未完成，以下临时文件可能仍存在，请核对并手动删除：%1$s</string>
     <string name="sftp_pending_commit_pin">权限修改临时文件可能仍存在，请核对并手动删除：%1$s</string>
+    <string name="sftp_pending_commit_message_staging">上次上传未完成，以下暂存文件可能仍存在，请核对并手动删除：%1$s</string>
+    <string name="sftp_pending_commit_staging">上传暂存文件可能仍存在，请核对并手动删除：%1$s（临时文件：%2$s）</string>
     <string name="sftp_pending_commit_ack">知道了</string>
     <string name="sftp_pending_commit_local">本机</string>
     <string name="sftp_pending_commit_remote">SFTP 主机</string>

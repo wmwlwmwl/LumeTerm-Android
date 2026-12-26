@@ -108,7 +108,13 @@ private data class FileActionTarget(
     val groupName: String? = null,
 )
 
-private data class OverwritePrompt(val name: String, val count: Int, val hasDir: Boolean, val proceed: () -> Unit)
+private data class OverwritePrompt(
+    val name: String,
+    val count: Int,
+    val hasDir: Boolean,
+    val unverified: Boolean = false,
+    val proceed: () -> Unit,
+)
 
 private data class PendingNoticeItem(val identity: String, val commit: PendingCommit, val otherHostKey: Boolean = false)
 
@@ -478,6 +484,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 } else {
                     null
                 }
+                if (expected != null && expected.contentHash == null) {
+                    throw IOException("无法读取目标内容，无法核验覆盖，已取消：${child.name}")
+                }
                 val base = progress.done.get()
                 val commitId = r.uploadFile(
                     remotePath = target,
@@ -753,6 +762,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     name = existing.first().first.name,
                     count = existing.size,
                     hasDir = existing.any { it.third.isDir },
+                    unverified = precheck.second.values.any { it.contentHash == null },
                     proceed = proceed,
                 )
             } else {
@@ -1653,6 +1663,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         ActionConfirmDialog(
             title = stringResource(R.string.sftp_overwrite_title),
             text = when {
+                prompt.unverified && prompt.count > 1 -> stringResource(R.string.sftp_overwrite_unverified_message_multi, prompt.count)
+                prompt.unverified -> stringResource(R.string.sftp_overwrite_unverified_message, prompt.name)
                 prompt.hasDir && prompt.count > 1 -> stringResource(R.string.sftp_overwrite_dir_message_multi, prompt.count)
                 prompt.hasDir -> stringResource(R.string.sftp_overwrite_dir_message, prompt.name)
                 prompt.count > 1 -> stringResource(R.string.sftp_overwrite_message_multi, prompt.count)
@@ -1687,6 +1699,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         val renameFormat = stringResource(R.string.sftp_pending_commit_rename)
         val placeholderFormat = stringResource(R.string.sftp_pending_commit_placeholder)
         val pinFormat = stringResource(R.string.sftp_pending_commit_pin)
+        val stagingFormat = stringResource(R.string.sftp_pending_commit_staging)
         val body = targets.joinToString("\n") { item ->
             val sideLabel = if (item.commit.side == PENDING_SIDE_LOCAL) localLabel else remoteLabel
             val label = if (item.otherHostKey) "$otherHostKeyLabel / $sideLabel" else sideLabel
@@ -1699,6 +1712,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 )
                 item.commit.note == PENDING_NOTE_PLACEHOLDER -> String.format(placeholderFormat, item.commit.target)
                 item.commit.note == PENDING_NOTE_PIN -> String.format(pinFormat, item.commit.target)
+                item.commit.note == PENDING_NOTE_STAGING -> String.format(stagingFormat, item.commit.target, item.commit.tempPath)
                 else -> item.commit.target
             }
             "$label：$detail"
@@ -1708,6 +1722,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 stringResource(R.string.sftp_pending_commit_message_placeholder, body)
             targets.all { it.commit.note == PENDING_NOTE_PIN } ->
                 stringResource(R.string.sftp_pending_commit_message_pin, body)
+            targets.all { it.commit.note == PENDING_NOTE_STAGING } ->
+                stringResource(R.string.sftp_pending_commit_message_staging, body)
             targets.all { it.commit.oldPath.isNotEmpty() } ->
                 stringResource(R.string.sftp_pending_commit_message_rename, body)
             else -> stringResource(R.string.sftp_pending_commit_message, body)

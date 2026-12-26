@@ -285,6 +285,11 @@ internal fun FileEditorScreen(
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: ReplaceResultUnknownException) {
+                stampUnverified = true
+                val errorText = context.editorErrorText(e)
+                saveError = errorText
+                message = context.getString(R.string.editor_save_failed, errorText)
             } catch (e: Exception) {
                 val errorText = context.editorErrorText(e)
                 saveError = errorText
