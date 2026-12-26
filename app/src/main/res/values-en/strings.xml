@@ -89,6 +89,7 @@ Local data is unaffected.</string>
     <string name="no_servers_hint">Add a server to start connecting</string>
     <string name="toggle_groups">Groups</string>
     <string name="more">More</string>
+    <string name="reorder_handle">Drag to reorder</string>
     <string name="basic_info">Basic info</string>
     <string name="font_size_with_value">Font size (%1$d)</string>
     <string name="proxy_node_management">Proxy node management</string>
@@ -99,6 +100,9 @@ Local data is unaffected.</string>
     <string name="server_count">%1$d servers</string>
     <string name="add">Add</string>
     <string name="search_servers">Search servers</string>
+    <string name="no_search_results_title">No matching servers</string>
+    <string name="no_search_results_hint">Try another keyword or clear the search to see all servers</string>
+    <string name="clear_search">Clear search</string>
     <string name="show_sensitive_short">Show Sensitive</string>
     <string name="hide_sensitive_short">Hide Sensitive</string>
     <string name="credentials">Credentials</string>
@@ -446,6 +450,10 @@ Local data is unaffected.</string>
     <string name="sftp_files_short">Files</string>
     <string name="sftp_local">Local</string>
     <string name="sftp_remote">Remote</string>
+    <string name="sftp_pane_both">Split</string>
+    <string name="sftp_go_up">Go up</string>
+    <string name="sftp_folder">Folder</string>
+    <string name="sftp_file">File</string>
     <string name="sftp_empty_dir">Empty folder</string>
     <string name="sftp_loading">Loading…</string>
     <string name="sftp_refresh">Refresh</string>

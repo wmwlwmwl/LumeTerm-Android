@@ -18,10 +18,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 @Composable
-fun ConnectStatusBar(connecting: Boolean, conn: Connection, connectDetails: List<String>) {
+fun ConnectStatusBar(connecting: Boolean, conn: Connection, connectDetails: List<String>, onCancel: (() -> Unit)? = null) {
     if (!connecting) return
     Box(modifier = Modifier.fillMaxSize().background(LuminColors.TerminalBg.copy(alpha = 0.94f))) {
         Column(
@@ -36,6 +37,12 @@ fun ConnectStatusBar(connecting: Boolean, conn: Connection, connectDetails: List
                 CircularProgressIndicator(modifier = Modifier.size(18.dp), color = LuminColors.TerminalCursor, strokeWidth = 2.dp)
                 Text("${conn.username}@${conn.host}:${conn.port}", color = LuminColors.TerminalTextMuted)
             }
+            if (onCancel != null) {
+                Spacer(Modifier.height(20.dp))
+                LuminSecondaryButton(onClick = onCancel) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
         }
         Column(
             modifier = Modifier
@@ -45,8 +52,14 @@ fun ConnectStatusBar(connecting: Boolean, conn: Connection, connectDetails: List
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            connectDetails.takeLast(8).forEach { detail ->
-                Text("ssh_connect: $detail", color = LuminColors.TerminalTextMuted, style = MaterialTheme.typography.bodySmall)
+            connectDetails.takeLast(4).forEach { detail ->
+                Text(
+                    detail,
+                    color = LuminColors.TerminalTextMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

@@ -12,12 +12,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -76,7 +82,7 @@ fun HomePage(
     // 分组身份就是连接原始 group 字段（空串=未分组），仅显示时替换成“未分组”文案
     val ungroupedLabel = stringResource(R.string.ungrouped)
     LazyColumn(
-        Modifier.fillMaxSize().background(LuminColors.SurfaceBase).padding(horizontal = 16.dp, vertical = 12.dp),
+        Modifier.fillMaxSize().background(LuminColors.SurfaceBase).navigationBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp),
         state = homeLazyListState,
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -98,6 +104,16 @@ fun HomePage(
                 value = searchQuery,
                 onValueChange = onSearchChange,
                 label = { Text(stringResource(R.string.search_servers)) },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                trailingIcon = if (searchQuery.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { onSearchChange("") }) {
+                            Icon(Icons.Default.Clear, contentDescription = stringResource(R.string.clear_search))
+                        }
+                    }
+                } else {
+                    null
+                },
                 modifier = Modifier.fillMaxWidth(),
                 shape = LuminControlShape,
                 colors = luminTextFieldColors(),
@@ -124,12 +140,21 @@ fun HomePage(
         }
         if (orderedGroups.isEmpty()) {
             item {
-                LuminEmptyState(
-                    title = stringResource(R.string.no_servers_title),
-                    description = stringResource(R.string.no_servers_hint),
-                    actionLabel = stringResource(R.string.add),
-                    onAction = onAddServer,
-                )
+                if (homeSearchHasNoResults(searchQuery, connections.size, orderedGroups.size)) {
+                    LuminEmptyState(
+                        title = stringResource(R.string.no_search_results_title),
+                        description = stringResource(R.string.no_search_results_hint),
+                        actionLabel = stringResource(R.string.clear_search),
+                        onAction = { onSearchChange("") },
+                    )
+                } else {
+                    LuminEmptyState(
+                        title = stringResource(R.string.no_servers_title),
+                        description = stringResource(R.string.no_servers_hint),
+                        actionLabel = stringResource(R.string.add),
+                        onAction = onAddServer,
+                    )
+                }
             }
         }
         orderedGroups.forEach { groupName ->
@@ -316,3 +341,6 @@ private fun resolveServerDragMove(
         }
     }
 }
+
+internal fun homeSearchHasNoResults(searchQuery: String, totalConnections: Int, visibleGroups: Int): Boolean =
+    searchQuery.isNotBlank() && totalConnections > 0 && visibleGroups == 0

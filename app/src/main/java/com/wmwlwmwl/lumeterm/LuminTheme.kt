@@ -12,11 +12,13 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -29,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -38,7 +41,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -131,13 +139,13 @@ val LuminLightPalette = LuminPalette(
     BorderFocus = Color(0xFF2563EB),
     TextPrimary = Color(0xFF111827),
     TextSecondary = Color(0xFF334155),
-    TextMuted = Color(0xFF6B7A8F),
+    TextMuted = Color(0xFF5B6B80),
     Accent = Color(0xFF2563EB),
     AccentHover = Color(0xFF1D4ED8),
     AccentDim = Color(0x142563EB),
-    Success = Color(0xFF16A34A),
+    Success = Color(0xFF15803D),
     Danger = Color(0xFFDC2626),
-    Warning = Color(0xFFCA8A04),
+    Warning = Color(0xFFB45309),
     Info = Color(0xFF7C3AED),
     // Light terminal — soft paper + dark ink, keys slightly raised.
     TerminalBg = Color(0xFFF7F9FB),
@@ -337,7 +345,13 @@ fun LuminPageHeader(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (onBack != null) {
-            LuminSecondaryButton(onClick = onBack) {
+            val backDescription = backLabel ?: stringResource(R.string.back)
+            LuminSecondaryButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .semantics { contentDescription = backDescription },
+            ) {
                 Text(backLabel ?: "←")
             }
         }
@@ -345,9 +359,21 @@ fun LuminPageHeader(
             Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(title, style = MaterialTheme.typography.headlineMedium, color = LuminColors.TextPrimary)
+            Text(
+                title,
+                style = MaterialTheme.typography.headlineMedium,
+                color = LuminColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (!subtitle.isNullOrBlank()) {
-                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = LuminColors.Accent)
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = LuminColors.Accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
         Row(
@@ -422,11 +448,13 @@ fun LuminChoiceChip(
         text = label,
         color = fg,
         style = MaterialTheme.typography.labelLarge,
+        textAlign = TextAlign.Center,
         modifier = modifier
+            .minimumInteractiveComponentSize()
             .clip(LuminChipShape)
             .background(bg)
             .then(if (selected) Modifier else Modifier.border(1.dp, LuminColors.BorderSubtle, LuminChipShape))
-            .clickable(enabled = enabled, onClick = onClick)
+            .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
     )
 }
@@ -594,12 +622,12 @@ fun LuminDialogHeader(
     title: String,
     modifier: Modifier = Modifier,
     onClose: (() -> Unit)? = null,
-    closeLabel: String = "关闭",
+    closeLabel: String? = null,
 ) {
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f), color = LuminColors.TextPrimary)
         if (onClose != null) {
-            LuminSecondaryButton(onClick = onClose) { Text(closeLabel) }
+            LuminSecondaryButton(onClick = onClose) { Text(closeLabel ?: stringResource(R.string.close)) }
         }
     }
 }
@@ -615,11 +643,13 @@ fun LuminIconChip(
         text = label,
         color = if (selected) LuminColors.OnAccent else LuminColors.TextSecondary,
         style = MaterialTheme.typography.labelLarge,
+        textAlign = TextAlign.Center,
         modifier = modifier
+            .minimumInteractiveComponentSize()
             .clip(LuminChipShape)
             .background(if (selected) LuminColors.Accent else LuminColors.SurfaceSunken)
             .then(if (selected) Modifier else Modifier.border(1.dp, LuminColors.BorderSubtle, LuminChipShape))
-            .clickable(onClick = onClick)
+            .selectable(selected = selected, role = Role.Tab, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 8.dp),
     )
 }

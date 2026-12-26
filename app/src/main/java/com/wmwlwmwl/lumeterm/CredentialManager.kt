@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -44,6 +46,7 @@ fun CredentialManager(
         Modifier
             .fillMaxSize()
             .background(LuminColors.SurfaceBase)
+            .navigationBarsPadding()
             .padding(horizontal = 16.dp, vertical = 12.dp)
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -71,8 +74,8 @@ fun CredentialManager(
                 colors = CardDefaults.cardColors(containerColor = LuminColors.SurfaceSunken),
                 border = BorderStroke(1.dp, LuminColors.BorderSubtle),
             ) {
-                Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(credential.name.ifBlank { credential.id }, color = LuminColors.TextPrimary, style = MaterialTheme.typography.titleMedium)
                         Text(
                             "${credential.username} · ${if (credential.authMethod == "privateKey") stringResource(R.string.private_key_auth) else stringResource(R.string.password_auth)}",
@@ -80,8 +83,16 @@ fun CredentialManager(
                             color = LuminColors.TextMuted,
                         )
                     }
-                    LuminSecondaryButton(onClick = { onEdit(credential) }) { Text(stringResource(R.string.edit)) }
-                    LuminDangerButton(onClick = { onDelete(credential) }) { Text(stringResource(R.string.delete)) }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LuminSecondaryButton(onClick = { onEdit(credential) }) { Text(stringResource(R.string.edit)) }
+                        LuminSecondaryButton(onClick = { onDelete(credential) }) {
+                            Text(stringResource(R.string.delete), color = LuminColors.Danger)
+                        }
+                    }
                 }
             }
         }
@@ -117,7 +128,7 @@ private fun CredentialEditDialog(
 
     Dialog(onDismissRequest = onDismiss) {
         LuminDialogCard {
-            Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.padding(16.dp).imePadding().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     if (isNew) stringResource(R.string.new_credential) else stringResource(R.string.edit_credential),
                     style = MaterialTheme.typography.titleLarge,

@@ -16,14 +16,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -35,6 +40,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -50,6 +58,7 @@ fun CompactConnectionRow(
     dragHandleModifier: Modifier = Modifier,
 ) {
     var showMenu by remember { mutableStateOf(false) }
+    val reorderLabel = stringResource(R.string.reorder_handle)
     val context = LocalContext.current
     val effective = conn.withCredential(credentials)
     fun copyText(text: String) {
@@ -76,7 +85,11 @@ fun CompactConnectionRow(
                 "⋮⋮",
                 color = LuminColors.TextMuted,
                 style = MaterialTheme.typography.bodySmall,
-                modifier = dragHandleModifier.padding(start = 8.dp, top = 10.dp, bottom = 10.dp),
+                textAlign = TextAlign.Center,
+                modifier = dragHandleModifier
+                    .defaultMinSize(minWidth = 40.dp, minHeight = 48.dp)
+                    .semantics { contentDescription = reorderLabel }
+                    .padding(start = 8.dp, top = 10.dp, bottom = 10.dp),
             )
             Row(
                 Modifier
@@ -96,14 +109,13 @@ fun CompactConnectionRow(
                     )
                 }
                 Box {
-                    Text(
-                        "⋮",
-                        color = LuminColors.TextMuted,
-                        style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier
-                            .combinedClickable(onClick = { showMenu = true }, onLongClick = { showMenu = true })
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                    )
+                    IconButton(onClick = { showMenu = true }) {
+                        Icon(
+                            Icons.Default.MoreVert,
+                            contentDescription = stringResource(R.string.more),
+                            tint = LuminColors.TextMuted,
+                        )
+                    }
                     DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
                         // 与 PC 端一致：密码复制/SSH 链接仅对密码认证（含密码凭证引用）的服务器显示，
                         // 私钥认证时隐藏，避免「显示却必失败」和暴露遗留密码

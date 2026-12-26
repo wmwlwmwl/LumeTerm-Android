@@ -819,7 +819,7 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
                         }
                     },
             )
-            ConnectStatusBar(connecting, conn, connectDetails)
+            ConnectStatusBar(connecting, conn, connectDetails, onCancel = { closeConnectionPage() })
         }
         if (!connecting) {
             TerminalToolbar(

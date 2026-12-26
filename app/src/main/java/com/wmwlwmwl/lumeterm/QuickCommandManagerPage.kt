@@ -11,10 +11,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -41,6 +46,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import org.json.JSONArray
@@ -302,7 +309,7 @@ fun QuickCommandManagerPage(quickCommandsRaw: String, onBack: () -> Unit, onSave
     @Composable
     fun ParentFolderSelector() {
         Box {
-            LuminPrimaryButton(onClick = { selectedParentExpanded = true }, modifier = Modifier.fillMaxWidth()){ Text(stringResource(R.string.folder_label, selectedParentName())) }
+            LuminSecondaryButton(onClick = { selectedParentExpanded = true }, modifier = Modifier.fillMaxWidth()){ Text(stringResource(R.string.folder_label, selectedParentName())) }
             DropdownMenu(expanded = selectedParentExpanded, onDismissRequest = { selectedParentExpanded = false }) {
                 folderOptions.forEach { option ->
                     DropdownMenuItem(
@@ -321,12 +328,12 @@ fun QuickCommandManagerPage(quickCommandsRaw: String, onBack: () -> Unit, onSave
     fun AddTypeDialog() {
         if (!showAddDialog) return
         Dialog(onDismissRequest = { showAddDialog = false }) {
-            LuminCard(Modifier.fillMaxWidth()) {
+            LuminDialogCard {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(stringResource(R.string.add_quick_command), style = MaterialTheme.typography.titleLarge)
                     LuminPrimaryButton(onClick = { showAddDialog = false; startAddCommand(emptyList()) }, modifier = Modifier.fillMaxWidth()){ Text(stringResource(R.string.add_command)) }
                     LuminPrimaryButton(onClick = { showAddDialog = false; startAddFolder(emptyList()) }, modifier = Modifier.fillMaxWidth()){ Text(stringResource(R.string.add_folder)) }
-                    LuminPrimaryButton(onClick = { showAddDialog = false }, modifier = Modifier.fillMaxWidth()){ Text(stringResource(R.string.cancel)) }
+                    LuminSecondaryButton(onClick = { showAddDialog = false }, modifier = Modifier.fillMaxWidth()){ Text(stringResource(R.string.cancel)) }
                 }
             }
         }
@@ -352,6 +359,7 @@ fun QuickCommandManagerPage(quickCommandsRaw: String, onBack: () -> Unit, onSave
     fun RenderVisibleNode(visibleNode: QuickCommandVisibleNode, isDragging: Boolean, dragModifier: Modifier) {
         val node = visibleNode.node
         val depth = visibleNode.depth
+        val moreLabel = stringResource(R.string.more)
         when (node) {
             is QuickCommandNode.Command -> {
                 Row(
@@ -384,16 +392,22 @@ fun QuickCommandManagerPage(quickCommandsRaw: String, onBack: () -> Unit, onSave
                     shape = LuminControlShape, colors = CardDefaults.cardColors(containerColor = LuminColors.SurfaceSunken), border = androidx.compose.foundation.BorderStroke(1.dp, LuminColors.BorderSubtle),
                 ) {
                     Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                if (collapsedFolders.contains(node.path)) collapsedFolders.remove(node.path) else collapsedFolders.add(node.path)
+                            },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text(
                                 if (collapsed) "▸ ${node.name}" else "▾ ${node.name}",
                                 color = LuminColors.Accent,
-                                modifier = Modifier.weight(1f).clickable {
-                                    if (collapsedFolders.contains(node.path)) collapsedFolders.remove(node.path) else collapsedFolders.add(node.path)
-                                },
+                                modifier = Modifier.weight(1f),
                             )
                             Box {
-                                LuminPrimaryButton(onClick = { folderMenuPath = node.indexPath }){ Text("⋮") }
+                                LuminSecondaryButton(
+                                    onClick = { folderMenuPath = node.indexPath },
+                                    modifier = Modifier.semantics { contentDescription = moreLabel },
+                                ) { Text("⋮") }
                                 DropdownMenu(expanded = folderMenuPath == node.indexPath, onDismissRequest = { folderMenuPath = null }) {
                                     DropdownMenuItem(
                                         text = { Text(stringResource(R.string.rename)) },
@@ -422,7 +436,7 @@ fun QuickCommandManagerPage(quickCommandsRaw: String, onBack: () -> Unit, onSave
 
     if (editingNode != null || addingCommandParent != null) {
         val isAdd = addingCommandParent != null
-        LazyColumn(Modifier.fillMaxSize().background(LuminColors.SurfaceBase).padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        LazyColumn(Modifier.fillMaxSize().background(LuminColors.SurfaceBase).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)).padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 LuminPageHeader(
                     title = if (isAdd) stringResource(R.string.new_quick_command) else stringResource(R.string.edit_quick_command),
@@ -466,7 +480,7 @@ fun QuickCommandManagerPage(quickCommandsRaw: String, onBack: () -> Unit, onSave
 
     if (editingFolder != null || addingFolderParent != null) {
         val isAdd = addingFolderParent != null
-        LazyColumn(Modifier.fillMaxSize().background(LuminColors.SurfaceBase).padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        LazyColumn(Modifier.fillMaxSize().background(LuminColors.SurfaceBase).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)).padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 LuminPageHeader(
                     title = if (isAdd) stringResource(R.string.new_folder) else stringResource(R.string.edit_folder),
@@ -495,7 +509,7 @@ fun QuickCommandManagerPage(quickCommandsRaw: String, onBack: () -> Unit, onSave
         return
     }
 
-    LazyColumn(Modifier.fillMaxSize().background(LuminColors.SurfaceBase).padding(horizontal = 16.dp, vertical = 12.dp), state = lazyListState, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    LazyColumn(Modifier.fillMaxSize().background(LuminColors.SurfaceBase).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)).padding(horizontal = 16.dp, vertical = 12.dp), state = lazyListState, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             LuminPageHeader(
                 title = stringResource(R.string.quick_command_management),

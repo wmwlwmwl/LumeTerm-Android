@@ -474,11 +474,11 @@ internal fun FileEditorScreen(
                             onClick = { showUnsaved = false },
                             modifier = Modifier.weight(1f),
                         ) { Text(stringResource(R.string.cancel)) }
-                        LuminPrimaryButton(
-                            onClick = { showUnsaved = false; save(closeAfter = true) },
-                            modifier = Modifier.weight(1f),
-                        ) { Text(stringResource(R.string.editor_save)) }
                     }
+                    LuminPrimaryButton(
+                        onClick = { showUnsaved = false; save(closeAfter = true) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(stringResource(R.string.editor_save)) }
                 }
             }
         }
@@ -509,11 +509,11 @@ internal fun FileEditorScreen(
                             onClick = { conflict = false; startReload() },
                             modifier = Modifier.weight(1f),
                         ) { Text(stringResource(R.string.editor_reload)) }
-                        LuminPrimaryButton(
-                            onClick = { conflict = false; save(force = true, closeAfter = closeAfterSave) },
-                            modifier = Modifier.weight(1f),
-                        ) { Text(stringResource(R.string.editor_overwrite)) }
                     }
+                    LuminPrimaryButton(
+                        onClick = { conflict = false; save(force = true, closeAfter = closeAfterSave) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(stringResource(R.string.editor_overwrite)) }
                 }
             }
         }
