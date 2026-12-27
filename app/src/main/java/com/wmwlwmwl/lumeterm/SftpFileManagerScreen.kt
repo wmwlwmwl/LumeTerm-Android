@@ -325,6 +325,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             remotePath = path
             remoteRetryPath = null
             selectedRemoteNames = emptySet()
+            connected = true
             return true
         } catch (e: CancellationException) {
             throw e
