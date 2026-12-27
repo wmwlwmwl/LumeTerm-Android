@@ -9,6 +9,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 
 class SshBackgroundService : Service() {
     private val localizedContext: Context
@@ -66,7 +67,8 @@ class SshBackgroundService : Service() {
     private fun buildNotification(entry: BackgroundSshSessions.Entry): android.app.Notification {
         val text = localizedContext
         return NotificationCompat.Builder(this, CHANNEL_ID)
-        .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+        .setSmallIcon(R.drawable.ic_stat_lumeterm)
+        .setColor(ContextCompat.getColor(this, R.color.lumin_accent))
         .setContentTitle(entry.conn.name.ifBlank { entry.conn.host })
         .setContentText(text.getString(R.string.background_session_running, entry.conn.username, entry.conn.host))
         .setOngoing(true)

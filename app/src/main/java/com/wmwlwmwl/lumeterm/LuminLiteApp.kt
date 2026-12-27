@@ -534,9 +534,7 @@ fun LuminLiteApp(
     val collapsedGroups = remember { mutableStateListOf<String>() }
     var searchQuery by remember { mutableStateOf("") }
     val filteredConnections = if (searchQuery.isBlank()) connections else connections.filter {
-        it.name.contains(searchQuery, ignoreCase = true) ||
-            it.host.contains(searchQuery, ignoreCase = true) ||
-            it.username.contains(searchQuery, ignoreCase = true)
+        connectionMatchesSearch(it, searchQuery)
     }
     // 分组顺序 = 连接列表里首次出现的顺序（未分组同样按位置参与），顺序即数据，不再单独存偏好。
     // 分组身份直接用原始 group 字段（空串=未分组），与重排/迁移逻辑保持一致，仅显示时替换成标签

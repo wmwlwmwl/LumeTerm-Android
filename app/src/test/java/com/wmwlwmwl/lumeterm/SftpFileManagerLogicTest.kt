@@ -133,6 +133,13 @@ class SftpFileManagerLogicTest {
     }
 
     @Test
+    fun mapsPaneLayoutsToVisiblePanes() {
+        assertEquals(listOf(Pane.Local, Pane.Remote), panesForLayout(PaneLayout.Both))
+        assertEquals(listOf(Pane.Local), panesForLayout(PaneLayout.Local))
+        assertEquals(listOf(Pane.Remote), panesForLayout(PaneLayout.Remote))
+    }
+
+    @Test
     fun togglesSelection() {
         assertEquals(setOf("a"), toggleSelection(emptySet(), "a"))
         assertEquals(setOf("a", "b"), toggleSelection(setOf("a"), "b"))

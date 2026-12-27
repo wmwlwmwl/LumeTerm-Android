@@ -5,6 +5,7 @@ import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
+import com.jcraft.jsch.Logger
 import com.jcraft.jsch.Proxy
 import com.jcraft.jsch.ProxyHTTP
 import com.jcraft.jsch.ProxySOCKS5
@@ -36,6 +37,21 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.withLock
+
+private val jschLogSink = ThreadLocal<(String) -> Unit?>()
+private val jschLoggerInstalled = AtomicBoolean(false)
+
+private fun ensureJschLogger() {
+    if (!jschLoggerInstalled.compareAndSet(false, true)) return
+    JSch.setLogger(object : Logger {
+        override fun isEnabled(level: Int): Boolean = level >= Logger.DEBUG
+        override fun log(level: Int, message: String) {
+            message.lineSequence().map { it.trimEnd() }.filter { it.isNotBlank() }.forEach { line ->
+                jschLogSink.get()?.invoke(line)
+            }
+        }
+    })
+}
 
 class HostKeyRejectedException : CancellationException("主机密钥未接受")
 
@@ -149,12 +165,12 @@ internal suspend fun connectSshSession(
     resolveText: (Int, Array<out Any>) -> String,
     onStatus: (String) -> Unit = {},
     onSessionCreated: (Session) -> Unit = {},
+    onLog: ((String) -> Unit)? = null,
 ): Session = withContext(Dispatchers.IO) {
     val t0 = System.currentTimeMillis()
     fun elapsed() = System.currentTimeMillis() - t0
     fun text(id: Int, vararg args: Any): String = resolveText(id, args)
     AppLog.i("SSH", "connect begin auth=${conn.authMethod} proxy=${conn.proxyMode}")
-    onStatus(text(R.string.ssh_preparing_connection, conn.host, conn.port))
     if (conn.authMethod == "privateKey" && conn.privateKey.isBlank()) {
         AppLog.e("SSH", "missing private key")
         throw IllegalStateException(text(R.string.ssh_missing_private_key))
@@ -164,7 +180,6 @@ internal suspend fun connectSshSession(
         throw IllegalStateException(text(R.string.ssh_missing_password))
     }
 
-    onStatus(text(R.string.ssh_creating_session))
     val hostKeyRejected = AtomicBoolean(false)
     val jsch = JSch().apply {
         hostKeyRepository = LocalHostKeyRepository(store, conn.host, conn.port, hostKeyRejected, confirmHostKey)
@@ -189,21 +204,26 @@ internal suspend fun connectSshSession(
         timeout = 15000
     }
     onSessionCreated(nextSession)
-    onStatus(text(R.string.ssh_connecting_socket))
     val tSock = System.currentTimeMillis()
-    runCatching { nextSession.connect(15000) }
-        .getOrElse {
-            AppLog.e("SSH", "session.connect failed after ${elapsed()}ms type=${it.javaClass.simpleName}")
-            if (hostKeyRejected.get() || it is CancellationException || it.cause is HostKeyRejectedException || it.message.orEmpty().contains("主机密钥未接受")) {
-                throw HostKeyRejectedException()
+    ensureJschLogger()
+    if (onLog != null) jschLogSink.set(onLog)
+    try {
+        runCatching { nextSession.connect(15000) }
+            .getOrElse {
+                AppLog.e("SSH", "session.connect failed after ${elapsed()}ms type=${it.javaClass.simpleName}")
+                if (hostKeyRejected.get() || it is CancellationException || it.cause is HostKeyRejectedException || it.message.orEmpty().contains("主机密钥未接受")) {
+                    throw HostKeyRejectedException()
+                }
+                val message = it.message.orEmpty()
+                if (message.contains("Auth fail", ignoreCase = true) || message.contains("Auth cancel", ignoreCase = true)) {
+                    throw IllegalStateException(text(R.string.ssh_authentication_error, message), it)
+                } else {
+                    throw IllegalStateException(text(R.string.ssh_connection_error, message.ifBlank { it.javaClass.simpleName }), it)
+                }
             }
-            val message = it.message.orEmpty()
-            if (message.contains("Auth fail", ignoreCase = true) || message.contains("Auth cancel", ignoreCase = true)) {
-                throw IllegalStateException(text(R.string.ssh_authentication_error, message), it)
-            } else {
-                throw IllegalStateException(text(R.string.ssh_connection_error, message.ifBlank { it.javaClass.simpleName }), it)
-            }
-        }
+    } finally {
+        if (onLog != null) jschLogSink.remove()
+    }
     AppLog.i("SSH", "session connected in ${System.currentTimeMillis() - tSock}ms (total ${elapsed()}ms)")
 
     if (hostKeyRejected.get()) {
@@ -273,6 +293,7 @@ class SshShellSession(
     suspend fun connect() = withContext(Dispatchers.IO) {
         val t0 = System.currentTimeMillis()
         fun elapsed() = System.currentTimeMillis() - t0
+        ensureJschLogger()
         val nextSession = connectSshSession(
             store = store,
             conn = conn,
@@ -285,33 +306,36 @@ class SshShellSession(
                     session = s
                 }
             },
+            onLog = onStatus,
         )
-        AppLog.i("SSH", "opening shell (total ${elapsed()}ms)")
-        onStatus(text(R.string.ssh_opening_shell))
-        val tShell = System.currentTimeMillis()
-        val nextChannel = nextSession.openChannel("shell") as ChannelShell
-        nextChannel.setPty(true)
-        // 仅 connect 前设一次保守尺寸；连上后再 setPtySize 在本机实测会断会话（含「只一次」）
-        nextChannel.setPtyType("xterm-256color", 80, 24, 640, 384)
-        val nextInput = nextChannel.inputStream
-        val nextOutput = nextChannel.outputStream
-        onStatus(text(R.string.ssh_connecting_channel))
-        nextChannel.connect(15000)
-        AppLog.i("SSH", "shell ready in ${System.currentTimeMillis() - tShell}ms (total ${elapsed()}ms), start reader")
+        jschLogSink.set { message -> onStatus(message) }
+        try {
+            AppLog.i("SSH", "opening shell (total ${elapsed()}ms)")
+            val tShell = System.currentTimeMillis()
+            val nextChannel = nextSession.openChannel("shell") as ChannelShell
+            nextChannel.setPty(true)
+            // 仅 connect 前设一次保守尺寸；连上后再 setPtySize 在本机实测会断会话（含「只一次」）
+            nextChannel.setPtyType("xterm-256color", 80, 24, 640, 384)
+            val nextInput = nextChannel.inputStream
+            val nextOutput = nextChannel.outputStream
+            nextChannel.connect(15000)
+            AppLog.i("SSH", "shell ready in ${System.currentTimeMillis() - tShell}ms (total ${elapsed()}ms), start reader")
 
-        io.withLock {
-            // close() 可能在 NonCancellable 连接途中先跑完：不得再挂上新 channel/reader
-            if (closed.get()) {
-                runCatching { nextChannel.disconnect() }
-                runCatching { nextSession.disconnect() }
-                throw CancellationException(text(R.string.ssh_connection_cancelled))
+            io.withLock {
+                // close() 可能在 NonCancellable 连接途中先跑完：不得再挂上新 channel/reader
+                if (closed.get()) {
+                    runCatching { nextChannel.disconnect() }
+                    runCatching { nextSession.disconnect() }
+                    throw CancellationException(text(R.string.ssh_connection_cancelled))
+                }
+                session = nextSession
+                channel = nextChannel
+                output = nextOutput
             }
-            session = nextSession
-            channel = nextChannel
-            output = nextOutput
+            startReader(nextInput)
+        } finally {
+            jschLogSink.remove()
         }
-        onStatus(text(R.string.ssh_waiting_output))
-        startReader(nextInput)
     }
 
     fun setOnOutput(callback: (ByteArray, Int) -> Unit) {

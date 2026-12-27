@@ -22,7 +22,9 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 import java.util.Vector
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 data class RemoteEntry(
     val name: String,
@@ -77,8 +79,13 @@ class SftpRemote(
     private val lifecycleLock = Any()
     private val closed = AtomicBoolean(false)
     @Volatile private var remotePendingIdentity = pendingCommitIdentity(conn, null)
+    @Volatile private var activeRemoteIdentity: String? = null
+    private val pendingCommitIdentities = ConcurrentHashMap<String, String>()
+    private val sessionGenerationCounter = AtomicInteger(0)
 
     fun pendingIdentity(): String = remotePendingIdentity
+
+    fun sessionGeneration(): Int = sessionGenerationCounter.get()
 
     private fun text(id: Int, vararg args: Any): String = resolveText(id, args)
 
@@ -102,7 +109,6 @@ class SftpRemote(
             runCatching { s.disconnect() }
             throw IllegalStateException(text(R.string.sftp_not_connected))
         }
-        remotePendingIdentity = pendingCommitIdentity(conn, hostKeyId(s))
         val ch = try {
             val opened = s.openChannel("sftp") as ChannelSftp
             opened.connect(15000)
@@ -119,6 +125,8 @@ class SftpRemote(
             }
             session = s
             channel = ch
+            remotePendingIdentity = pendingCommitIdentity(conn, hostKeyId(s))
+            sessionGenerationCounter.incrementAndGet()
         }
         try {
             val initial = conn.fileManagerInitPath.trim()
@@ -135,13 +143,28 @@ class SftpRemote(
         }
     }
 
-    private suspend fun <T> withChannel(block: (ChannelSftp) -> T): T = withContext(Dispatchers.IO) {
+    fun isConnected(): Boolean = synchronized(lifecycleLock) {
+        !closed.get() && channel?.isConnected == true && session?.isConnected == true
+    }
+
+    private suspend fun <T> withChannel(expectedGeneration: Int? = null, block: (ChannelSftp) -> T): T = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val ch = channel
-            if (closed.get() || ch == null || !ch.isConnected) {
-                throw IllegalStateException(text(R.string.sftp_not_connected))
+            val (ch, identity) = synchronized(lifecycleLock) {
+                if (expectedGeneration != null && sessionGenerationCounter.get() != expectedGeneration) {
+                    throw IllegalStateException(text(R.string.sftp_not_connected))
+                }
+                val current = channel
+                if (closed.get() || current == null || !current.isConnected) {
+                    throw IllegalStateException(text(R.string.sftp_not_connected))
+                }
+                current to remotePendingIdentity
             }
-            block(ch)
+            activeRemoteIdentity = identity
+            try {
+                block(ch)
+            } finally {
+                activeRemoteIdentity = null
+            }
         }
     }
 
@@ -346,7 +369,7 @@ class SftpRemote(
         }
     }
 
-    suspend fun mkdir(path: String) = withChannel { ch ->
+    suspend fun mkdir(path: String, expectedGeneration: Int? = null) = withChannel(expectedGeneration) { ch ->
         val name = path.substringAfterLast('/')
         val parent = parentRemotePath(path)
         val resolvedParent = runCatching { ch.realpath(parent) }.getOrDefault(parent)
@@ -357,7 +380,7 @@ class SftpRemote(
         ensureRemoteDirs(ch, path, exclusive)
     }
 
-    suspend fun createFile(path: String) = withChannel { ch ->
+    suspend fun createFile(path: String, expectedGeneration: Int? = null) = withChannel(expectedGeneration) { ch ->
         val name = path.substringAfterLast('/')
         val parent = parentRemotePath(path)
         val resolvedParent = runCatching { ch.realpath(parent) }.getOrDefault(parent)
@@ -413,7 +436,7 @@ class SftpRemote(
             }?.substringBefore(':')
     }.getOrNull()
 
-    suspend fun chmod(path: String, mode: Int, uid: Int? = null, gid: Int? = null) = withChannel { ch ->
+    suspend fun chmod(path: String, mode: Int, uid: Int? = null, gid: Int? = null, expectedGeneration: Int? = null) = withChannel(expectedGeneration) { ch ->
         if (mode !in 0..0x1FF) throw IOException("无效权限：${mode.toString(8)}")
         val attrs = lstatOrNull(ch, path) ?: throw IOException("文件不存在")
         if (attrs.isLink) throw IOException("不支持修改符号链接权限")
@@ -524,7 +547,7 @@ class SftpRemote(
         removePendingCommit(commitId)
     }
 
-    suspend fun rename(oldPath: String, newPath: String) = withChannel { ch ->
+    suspend fun rename(oldPath: String, newPath: String, expectedGeneration: Int? = null) = withChannel(expectedGeneration) { ch ->
         val oldAttrs = lstatOrNull(ch, oldPath) ?: throw IOException("文件不存在")
         val newName = newPath.substringAfterLast('/')
         if (oldAttrs.isLink) throw IOException("不支持重命名符号链接：${oldPath.substringAfterLast('/')}")
@@ -666,7 +689,7 @@ class SftpRemote(
         }
     }
 
-    suspend fun delete(path: String) = withChannel { ch ->
+    suspend fun delete(path: String, expectedGeneration: Int? = null) = withChannel(expectedGeneration) { ch ->
         if (path.isBlank() || path == "/") throw IllegalArgumentException("不能删除根目录")
         deleteRecursive(ch, path)
     }
@@ -913,7 +936,7 @@ class SftpRemote(
         tempPath: String = "",
         note: String = "",
     ): String {
-        val identity = if (side == PENDING_SIDE_LOCAL) PENDING_LOCAL_IDENTITY else remotePendingIdentity
+        val identity = if (side == PENDING_SIDE_LOCAL) PENDING_LOCAL_IDENTITY else activeRemoteIdentity ?: remotePendingIdentity
         val id = UUID.randomUUID().toString()
         // 先标记活动再持久化：新页面在记录落盘后、标记前确认时不会误删尚未完成的提交记录
         LocalStore.markPendingCommitActive(id)
@@ -925,6 +948,7 @@ class SftpRemote(
             runCatching { store.removePendingCommit(identity, id) }
             throw IOException("无法记录待确认提交，已取消操作")
         }
+        pendingCommitIdentities[id] = identity
         return id
     }
 
@@ -935,8 +959,9 @@ class SftpRemote(
         tempPath: String = "",
         note: String = "",
     ): Boolean = runCatching {
+        val identity = pendingCommitIdentities[commitId] ?: remotePendingIdentity
         store.updatePendingCommit(
-            remotePendingIdentity,
+            identity,
             PendingCommit(commitId, PENDING_SIDE_REMOTE, target, oldPath, tempPath, note),
         )
     }.getOrDefault(false)
@@ -945,9 +970,12 @@ class SftpRemote(
         updatePendingCommit(commitId, target, note = note)
 
     private fun removePendingCommit(commitId: String): Boolean {
+        val recorded = pendingCommitIdentities[commitId]
         val local = runCatching { store.removePendingCommit(PENDING_LOCAL_IDENTITY, commitId) }.getOrDefault(false)
         val remote = runCatching { store.removePendingCommit(remotePendingIdentity, commitId) }.getOrDefault(false)
-        return local && remote
+        val recordedRemoved = recorded?.let { runCatching { store.removePendingCommit(it, commitId) }.getOrDefault(false) } ?: true
+        if (recorded != null && recordedRemoved) pendingCommitIdentities.remove(commitId, recorded)
+        return local && remote && recordedRemoved
     }
 
     /** 提交前把暂存文件的所有者、所属组与权限恢复为目标文件的值；仅修改不一致的字段，任一步失败都中止提交 */

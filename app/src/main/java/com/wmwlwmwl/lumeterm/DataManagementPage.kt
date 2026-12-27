@@ -3,6 +3,7 @@ package com.wmwlwmwl.lumeterm
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -23,7 +24,7 @@ fun DataManagementPage(
     onImport: () -> Unit,
 ) {
     LuminDialogCard {
-        Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.padding(16.dp).imePadding().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             LuminDialogHeader(title = stringResource(R.string.data_management), onClose = onClose, closeLabel = stringResource(R.string.close))
 
             LuminSoftPanel {

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -47,7 +48,7 @@ fun ProxyNodeManager(
         Modifier
             .fillMaxSize()
             .background(LuminColors.SurfaceBase)
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .luminPagePadding()
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -74,13 +75,21 @@ fun ProxyNodeManager(
                 colors = CardDefaults.cardColors(containerColor = LuminColors.SurfaceSunken),
                 border = BorderStroke(1.dp, LuminColors.BorderSubtle),
             ) {
-                Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(node.name.ifBlank { node.host }, color = LuminColors.TextPrimary, style = MaterialTheme.typography.titleMedium)
                         Text("${node.type.uppercase()}  ${node.host}:${node.port}", style = MaterialTheme.typography.bodySmall, color = LuminColors.TextMuted)
                     }
-                    LuminSecondaryButton(onClick = { creating = false; editing = node }) { Text(stringResource(R.string.edit)) }
-                    LuminDangerButton(onClick = { onDelete(node) }) { Text(stringResource(R.string.delete)) }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LuminSecondaryButton(onClick = { creating = false; editing = node }) { Text(stringResource(R.string.edit)) }
+                        LuminSecondaryButton(onClick = { onDelete(node) }) {
+                            Text(stringResource(R.string.delete), color = LuminColors.Danger)
+                        }
+                    }
                 }
             }
         }
@@ -115,7 +124,7 @@ private fun ProxyEditDialog(
 
     Dialog(onDismissRequest = onDismiss) {
         LuminDialogCard {
-            Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.padding(16.dp).imePadding().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     if (initial == null) stringResource(R.string.new_proxy_node) else stringResource(R.string.edit_proxy_node),
                     style = MaterialTheme.typography.titleLarge,

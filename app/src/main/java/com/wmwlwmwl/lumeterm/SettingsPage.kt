@@ -50,7 +50,7 @@ fun SettingsPage(
         Modifier
             .fillMaxSize()
             .background(LuminColors.SurfaceBase)
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .luminPagePadding()
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {

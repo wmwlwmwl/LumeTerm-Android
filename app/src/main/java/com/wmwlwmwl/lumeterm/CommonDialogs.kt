@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -89,7 +90,7 @@ fun ConfirmDialog(title: String, text: String, onCancel: () -> Unit, onConfirm: 
 fun MigrationGuideDialog(onDismiss: () -> Unit, onNeverShow: () -> Unit) {
     Dialog(onDismissRequest = onDismiss) {
         LuminDialogCard {
-            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.padding(18.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(stringResource(R.string.migration_guide_title), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
                 Text(
                     stringResource(R.string.migration_guide_body),
@@ -177,7 +178,7 @@ fun PasswordPromptDialog(
 ) {
     Dialog(onDismissRequest = onDismiss) {
         LuminDialogCard {
-            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.padding(18.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(title, style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
                 if (!message.isNullOrBlank()) {
                     Text(message, style = MaterialTheme.typography.bodyMedium, color = LuminColors.TextSecondary)

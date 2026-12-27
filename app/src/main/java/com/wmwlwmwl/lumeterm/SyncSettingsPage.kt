@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -222,7 +223,7 @@ fun SyncSettingsPage(
     }
 
     Column(
-        Modifier.fillMaxSize().background(LuminColors.SurfaceBase).padding(horizontal = 16.dp, vertical = 12.dp).verticalScroll(rememberScrollState()),
+        Modifier.fillMaxSize().background(LuminColors.SurfaceBase).luminPagePadding().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         LuminPageHeader(
@@ -246,11 +247,12 @@ fun SyncSettingsPage(
                 Text(stringResource(R.string.auto_sync_mode_hint), style = MaterialTheme.typography.bodySmall, color = LuminColors.Accent)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     listOf("webdav" to "WebDAV", "r2" to "R2 (S3)", "ftp" to "FTP", "sftp" to "SFTP", "all" to stringResource(R.string.all)).forEach { (id, label) ->
-                        if (syncMode == id) {
-                            LuminPrimaryButton(enabled = !syncBusy && !passwordChanging, onClick = { syncMode = id; store.saveSyncMode(id) }){ Text(label) }
-                        } else {
-                            LuminSecondaryButton(enabled = !syncBusy && !passwordChanging, onClick = { syncMode = id; store.saveSyncMode(id) }){ Text(label) }
-                        }
+                        LuminChoiceChip(
+                            label = label,
+                            selected = syncMode == id,
+                            onClick = { syncMode = id; store.saveSyncMode(id) },
+                            enabled = !syncBusy && !passwordChanging,
+                        )
                     }
                 }
             }
@@ -282,11 +284,12 @@ fun SyncSettingsPage(
 
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             listOf("webdav" to "WebDAV", "r2" to "R2 (S3)", "ftp" to "FTP", "sftp" to "SFTP").forEach { (id, label) ->
-                if (provider == id) {
-                    LuminPrimaryButton(enabled = !syncBusy && !passwordChanging && !syncing && !restoring, onClick = { provider = id }){ Text(label) }
-                } else {
-                    LuminSecondaryButton(enabled = !syncBusy && !passwordChanging && !syncing && !restoring, onClick = { provider = id }){ Text(label) }
-                }
+                LuminChoiceChip(
+                    label = label,
+                    selected = provider == id,
+                    onClick = { provider = id },
+                    enabled = !syncBusy && !passwordChanging && !syncing && !restoring,
+                )
             }
         }
 
@@ -861,6 +864,8 @@ fun SyncSettingsPage(
                         label = { Text(stringResource(R.string.recovery_password)) },
                         visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
+                        shape = LuminControlShape,
+                        colors = luminTextFieldColors(),
                     )
                 }
             },
@@ -986,6 +991,8 @@ fun SyncSettingsPage(
                         label = { Text(stringResource(R.string.recovery_password)) },
                         visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
+                        shape = LuminControlShape,
+                        colors = luminTextFieldColors(),
                     )
                 }
             },
@@ -1007,6 +1014,7 @@ fun SyncSettingsPage(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WebDavConfigCard(store: LocalStore, editing: Boolean, onEditingChange: (Boolean) -> Unit, onMessage: (String) -> Unit) {
     // 保存后需触发重组，否则 configured 仍按旧快照判断，表单不会收起
@@ -1029,17 +1037,17 @@ fun WebDavConfigCard(store: LocalStore, editing: Boolean, onEditingChange: (Bool
             Text("WebDAV", style = MaterialTheme.typography.titleMedium)
 
             if (configured && !editing) {
-                Text(stringResource(R.string.endpoint, cfg.url), style = MaterialTheme.typography.bodySmall, color = LuminColors.Accent)
-                Text(stringResource(R.string.user_label, cfg.username), style = MaterialTheme.typography.bodySmall, color = LuminColors.Accent)
-                Text(stringResource(R.string.directory_label, cfg.remotePath), style = MaterialTheme.typography.bodySmall, color = LuminColors.Accent)
+                Text(stringResource(R.string.endpoint, cfg.url), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextSecondary)
+                Text(stringResource(R.string.user_label, cfg.username), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextSecondary)
+                Text(stringResource(R.string.directory_label, cfg.remotePath), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextSecondary)
                 LuminPrimaryButton(onClick = { onEditingChange(true) }){ Text(stringResource(R.string.change_config)) }
             } else {
-                OutlinedTextField(url, { url = it }, label = { Text(stringResource(R.string.webdav_url)) }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(username, { username = it }, label = { Text(stringResource(R.string.username)) }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(password, { password = it }, label = { Text(stringResource(R.string.password_or_token)) }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(remotePath, { remotePath = it }, label = { Text(stringResource(R.string.remote_directory)) }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(maxBackups, { maxBackups = it.filter { c -> c.isDigit() } }, label = { Text(stringResource(R.string.backup_retention_count)) }, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(url, { url = it }, label = { Text(stringResource(R.string.webdav_url)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                OutlinedTextField(username, { username = it }, label = { Text(stringResource(R.string.username)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                OutlinedTextField(password, { password = it }, label = { Text(stringResource(R.string.password_or_token)) }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                OutlinedTextField(remotePath, { remotePath = it }, label = { Text(stringResource(R.string.remote_directory)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                OutlinedTextField(maxBackups, { maxBackups = it.filter { c -> c.isDigit() } }, label = { Text(stringResource(R.string.backup_retention_count)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     LuminSecondaryButton(enabled = !testing && !saving, onClick = {
                         testing = true
                         scope.launch {
@@ -1066,6 +1074,7 @@ fun WebDavConfigCard(store: LocalStore, editing: Boolean, onEditingChange: (Bool
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun R2ConfigCard(store: LocalStore, editing: Boolean, onEditingChange: (Boolean) -> Unit, onMessage: (String) -> Unit) {
     var revision by remember { mutableStateOf(0) }
@@ -1089,19 +1098,19 @@ fun R2ConfigCard(store: LocalStore, editing: Boolean, onEditingChange: (Boolean)
             Text("R2 (S3)", style = MaterialTheme.typography.titleMedium)
 
             if (configured && !editing) {
-                Text(stringResource(R.string.r2_bucket_label, cfg.bucket), style = MaterialTheme.typography.bodySmall, color = LuminColors.Accent)
-                Text(stringResource(R.string.endpoint, cfg.endpoint), style = MaterialTheme.typography.bodySmall, color = LuminColors.Accent)
-                Text(stringResource(R.string.prefix_label, cfg.prefix), style = MaterialTheme.typography.bodySmall, color = LuminColors.Accent)
+                Text(stringResource(R.string.r2_bucket_label, cfg.bucket), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextSecondary)
+                Text(stringResource(R.string.endpoint, cfg.endpoint), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextSecondary)
+                Text(stringResource(R.string.prefix_label, cfg.prefix), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextSecondary)
                 LuminPrimaryButton(onClick = { onEditingChange(true) }){ Text(stringResource(R.string.change_config)) }
             } else {
-                OutlinedTextField(accessKeyId, { accessKeyId = it }, label = { Text(stringResource(R.string.access_key_id)) }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(secretAccessKey, { secretAccessKey = it }, label = { Text(stringResource(R.string.secret_access_key)) }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(bucket, { bucket = it }, label = { Text(stringResource(R.string.bucket)) }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(endpoint, { endpoint = it }, label = { Text(stringResource(R.string.endpoint_address)) }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(region, { region = it }, label = { Text(stringResource(R.string.region)) }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(prefix, { prefix = it }, label = { Text(stringResource(R.string.prefix)) }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(maxBackups, { maxBackups = it.filter { c -> c.isDigit() } }, label = { Text(stringResource(R.string.backup_retention_count)) }, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(accessKeyId, { accessKeyId = it }, label = { Text(stringResource(R.string.access_key_id)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                OutlinedTextField(secretAccessKey, { secretAccessKey = it }, label = { Text(stringResource(R.string.secret_access_key)) }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                OutlinedTextField(bucket, { bucket = it }, label = { Text(stringResource(R.string.bucket)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                OutlinedTextField(endpoint, { endpoint = it }, label = { Text(stringResource(R.string.endpoint_address)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                OutlinedTextField(region, { region = it }, label = { Text(stringResource(R.string.region)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                OutlinedTextField(prefix, { prefix = it }, label = { Text(stringResource(R.string.prefix)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                OutlinedTextField(maxBackups, { maxBackups = it.filter { c -> c.isDigit() } }, label = { Text(stringResource(R.string.backup_retention_count)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     LuminSecondaryButton(enabled = !testing && !saving, onClick = {
                         testing = true
                         scope.launch {
@@ -1131,6 +1140,7 @@ fun R2ConfigCard(store: LocalStore, editing: Boolean, onEditingChange: (Boolean)
 private fun formatSyncTime(time: Long): String =
     SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(time))
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HostPortConfigCard(
     title: String,
@@ -1175,14 +1185,14 @@ fun HostPortConfigCard(
             Text(title, style = MaterialTheme.typography.titleMedium)
 
             if (configured && !editing) {
-                Text(stringResource(R.string.host_label, host), style = MaterialTheme.typography.bodySmall, color = LuminColors.Accent)
-                Text(stringResource(R.string.user_label, username), style = MaterialTheme.typography.bodySmall, color = LuminColors.Accent)
-                Text(stringResource(R.string.directory_label, remoteDir), style = MaterialTheme.typography.bodySmall, color = LuminColors.Accent)
+                Text(stringResource(R.string.host_label, host), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextSecondary)
+                Text(stringResource(R.string.user_label, username), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextSecondary)
+                Text(stringResource(R.string.directory_label, remoteDir), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextSecondary)
                 if (supportsFtpMode) {
                     Text(stringResource(R.string.mode_label, if (ftpMode == FTP_MODE_PLAIN) stringResource(R.string.plain_ftp_unsafe) else stringResource(R.string.explicit_ftps_recommended)), style = MaterialTheme.typography.bodySmall, color = if (ftpMode == FTP_MODE_PLAIN) LuminColors.Danger else LuminColors.Accent)
                 }
                 if (supportsKeyAuth && privateKey.isNotBlank()) {
-                    Text(stringResource(R.string.auth_key_label), style = MaterialTheme.typography.bodySmall, color = LuminColors.Accent)
+                    Text(stringResource(R.string.auth_key_label), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextSecondary)
                 }
                 LuminPrimaryButton(onClick = { editing = true }){ Text(stringResource(R.string.change_config)) }
             } else {
@@ -1195,9 +1205,9 @@ fun HostPortConfigCard(
                         Text(stringResource(R.string.plain_ftp_warning), color = LuminColors.Danger, style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                OutlinedTextField(host, { host = it }, label = { Text(stringResource(R.string.server_address)) }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(port, { port = it.filter { c -> c.isDigit() } }, label = { Text(stringResource(R.string.port)) }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(username, { username = it }, label = { Text(stringResource(R.string.username)) }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(host, { host = it }, label = { Text(stringResource(R.string.server_address)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                OutlinedTextField(port, { port = it.filter { c -> c.isDigit() } }, label = { Text(stringResource(R.string.port)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                OutlinedTextField(username, { username = it }, label = { Text(stringResource(R.string.username)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
                 if (supportsKeyAuth) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(selected = !useKeyAuth, onClick = { useKeyAuth = false }, label = { Text(stringResource(R.string.password)) })
@@ -1205,14 +1215,14 @@ fun HostPortConfigCard(
                     }
                 }
                 if (supportsKeyAuth && useKeyAuth) {
-                    OutlinedTextField(privateKey, { privateKey = it }, label = { Text(stringResource(R.string.private_key_pem)) }, modifier = Modifier.fillMaxWidth(), minLines = 3)
-                    OutlinedTextField(passphrase, { passphrase = it }, label = { Text(stringResource(R.string.private_key_passphrase_optional_parentheses)) }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(privateKey, { privateKey = it }, label = { Text(stringResource(R.string.private_key_pem)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors(), minLines = 3)
+                    OutlinedTextField(passphrase, { passphrase = it }, label = { Text(stringResource(R.string.private_key_passphrase_optional_parentheses)) }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
                 } else {
-                    OutlinedTextField(password, { password = it }, label = { Text(stringResource(R.string.password)) }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(password, { password = it }, label = { Text(stringResource(R.string.password)) }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
                 }
-                OutlinedTextField(remoteDir, { remoteDir = it }, label = { Text(stringResource(R.string.remote_directory)) }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(maxBackups, { maxBackups = it.filter { c -> c.isDigit() } }, label = { Text(stringResource(R.string.backup_retention_count)) }, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(remoteDir, { remoteDir = it }, label = { Text(stringResource(R.string.remote_directory)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                OutlinedTextField(maxBackups, { maxBackups = it.filter { c -> c.isDigit() } }, label = { Text(stringResource(R.string.backup_retention_count)) }, modifier = Modifier.fillMaxWidth(), shape = LuminControlShape, colors = luminTextFieldColors())
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     LuminSecondaryButton(enabled = !testing && !saving, onClick = {
                         testing = true
                         scope.launch {

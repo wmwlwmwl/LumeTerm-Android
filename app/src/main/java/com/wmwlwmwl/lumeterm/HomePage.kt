@@ -16,8 +16,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -76,9 +81,9 @@ fun HomePage(
     // 分组身份就是连接原始 group 字段（空串=未分组），仅显示时替换成“未分组”文案
     val ungroupedLabel = stringResource(R.string.ungrouped)
     LazyColumn(
-        Modifier.fillMaxSize().background(LuminColors.SurfaceBase).padding(horizontal = 16.dp, vertical = 12.dp),
+        Modifier.fillMaxSize().background(LuminColors.SurfaceBase).luminPagePadding(),
         state = homeLazyListState,
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item {
             LuminPageHeader(
@@ -98,6 +103,16 @@ fun HomePage(
                 value = searchQuery,
                 onValueChange = onSearchChange,
                 label = { Text(stringResource(R.string.search_servers)) },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                trailingIcon = if (searchQuery.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { onSearchChange("") }) {
+                            Icon(Icons.Default.Clear, contentDescription = stringResource(R.string.clear_search))
+                        }
+                    }
+                } else {
+                    null
+                },
                 modifier = Modifier.fillMaxWidth(),
                 shape = LuminControlShape,
                 colors = luminTextFieldColors(),
@@ -124,12 +139,21 @@ fun HomePage(
         }
         if (orderedGroups.isEmpty()) {
             item {
-                LuminEmptyState(
-                    title = stringResource(R.string.no_servers_title),
-                    description = stringResource(R.string.no_servers_hint),
-                    actionLabel = stringResource(R.string.add),
-                    onAction = onAddServer,
-                )
+                if (homeSearchHasNoResults(searchQuery, connections.size, orderedGroups.size)) {
+                    LuminEmptyState(
+                        title = stringResource(R.string.no_search_results_title),
+                        description = stringResource(R.string.no_search_results_hint),
+                        actionLabel = stringResource(R.string.clear_search),
+                        onAction = { onSearchChange("") },
+                    )
+                } else {
+                    LuminEmptyState(
+                        title = stringResource(R.string.no_servers_title),
+                        description = stringResource(R.string.no_servers_hint),
+                        actionLabel = stringResource(R.string.add),
+                        onAction = onAddServer,
+                    )
+                }
             }
         }
         orderedGroups.forEach { groupName ->
@@ -144,7 +168,7 @@ fun HomePage(
                         border = BorderStroke(1.dp, LuminColors.BorderSubtle),
                         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                     ) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -158,7 +182,7 @@ fun HomePage(
                                     },
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(if (collapsed) "▸" else "▾", color = LuminColors.Accent)
+                                LuminFolderIcon(open = !collapsed)
                                 Spacer(Modifier.size(10.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(groupName.ifEmpty { ungroupedLabel }, style = MaterialTheme.typography.titleMedium, color = LuminColors.TextPrimary)
@@ -198,7 +222,6 @@ fun HomePage(
                 }
             }
         }
-        item { Spacer(Modifier.height(8.dp)) }
     }
 }
 
@@ -316,3 +339,12 @@ private fun resolveServerDragMove(
         }
     }
 }
+
+internal fun connectionMatchesSearch(conn: Connection, query: String): Boolean =
+    conn.name.contains(query, ignoreCase = true) ||
+        conn.host.contains(query, ignoreCase = true) ||
+        conn.username.contains(query, ignoreCase = true) ||
+        conn.group.contains(query, ignoreCase = true)
+
+internal fun homeSearchHasNoResults(searchQuery: String, totalConnections: Int, visibleGroups: Int): Boolean =
+    searchQuery.isNotBlank() && totalConnections > 0 && visibleGroups == 0

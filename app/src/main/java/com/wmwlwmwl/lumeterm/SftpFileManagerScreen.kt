@@ -25,24 +25,27 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -59,13 +62,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,6 +97,58 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal enum class Pane { Local, Remote }
+
+internal enum class PaneLayout { Both, Local, Remote }
+
+internal fun panesForLayout(layout: PaneLayout): List<Pane> = when (layout) {
+    PaneLayout.Both -> listOf(Pane.Local, Pane.Remote)
+    PaneLayout.Local -> listOf(Pane.Local)
+    PaneLayout.Remote -> listOf(Pane.Remote)
+}
+
+private val FolderIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "LuminFolder",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(10f, 4f)
+            lineTo(4f, 4f)
+            curveTo(2.9f, 4f, 2f, 4.9f, 2f, 6f)
+            verticalLineTo(18f)
+            curveTo(2f, 19.1f, 2.9f, 20f, 4f, 20f)
+            horizontalLineTo(20f)
+            curveTo(21.1f, 20f, 22f, 19.1f, 22f, 18f)
+            verticalLineTo(8f)
+            curveTo(22f, 6.9f, 21.1f, 6f, 20f, 6f)
+            horizontalLineTo(12f)
+            lineTo(10f, 4f)
+            close()
+        }
+    }.build()
+}
+
+private val FileIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "LuminFile",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(6f, 2f)
+            lineTo(14f, 2f)
+            lineTo(20f, 8f)
+            lineTo(20f, 22f)
+            lineTo(6f, 22f)
+            close()
+        }
+    }.build()
+}
 
 private enum class NewEntryType { File, Folder }
 
@@ -117,6 +178,8 @@ private data class OverwritePrompt(
 )
 
 private data class PendingNoticeItem(val identity: String, val commit: PendingCommit, val otherHostKey: Boolean = false)
+
+private data class DestinationConfirm(val uploading: Boolean, val destination: String, val proceed: () -> Unit)
 
 private class TransferProgress {
     val done = AtomicLong(0)
@@ -174,6 +237,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
     val transferRef = remember { AtomicReference<TransferProgress?>(null) }
     var activeTransfer by remember { mutableStateOf<TransferProgress?>(null) }
+    var transferPreparing by remember { mutableStateOf(false) }
+    var deleteInProgress by remember { mutableStateOf(false) }
     var transferName by remember { mutableStateOf("") }
     var transferUploading by remember { mutableStateOf(true) }
     var transferTick by remember { mutableStateOf(0L) }
@@ -193,14 +258,18 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     var retryNonce by remember(conn.id) { mutableStateOf(0) }
 
     var remotePath by remember(conn.id) { mutableStateOf("") }
+    var remoteRetryPath by remember(conn.id) { mutableStateOf<String?>(null) }
+    val remoteLoadSeq = remember { AtomicInteger(0) }
     var remoteEntries by remember(conn.id) { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     var remoteLoading by remember(conn.id) { mutableStateOf(false) }
     var remoteError by remember(conn.id) { mutableStateOf<String?>(null) }
     var selectedRemoteNames by remember(conn.id) { mutableStateOf<Set<String>>(emptySet()) }
+    var paneLayout by remember(conn.id) { mutableStateOf(PaneLayout.Both) }
 
     var hasLocalPermission by remember { mutableStateOf(hasLocalStoragePermission(context)) }
     var localRoot by remember { mutableStateOf<File?>(null) }
     var localPath by remember { mutableStateOf("") }
+    var localRetryPath by remember { mutableStateOf<String?>(null) }
     var localEntries by remember { mutableStateOf<List<LocalEntry>>(emptyList()) }
     var localLoading by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
@@ -215,6 +284,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     var newEntryPane by remember { mutableStateOf<Pane?>(null) }
     var newEntryTarget by remember { mutableStateOf<Pair<Pane, NewEntryType>?>(null) }
     var pendingOverwrite by remember { mutableStateOf<OverwritePrompt?>(null) }
+    var pendingDestinationConfirm by remember { mutableStateOf<DestinationConfirm?>(null) }
     var showLeaveConfirm by remember { mutableStateOf(false) }
     var leaving by remember { mutableStateOf(false) }
     var pendingCommitNotice by remember(conn.id) { mutableStateOf<List<PendingNoticeItem>?>(null) }
@@ -242,26 +312,34 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         onBack()
     }
 
-    suspend fun loadRemote(path: String) {
-        val r = remote ?: return
+    suspend fun loadRemote(path: String): Boolean {
+        val r = remote ?: return false
+        val seq = remoteLoadSeq.incrementAndGet()
+        remoteRetryPath = path
         remoteLoading = true
         remoteError = null
         try {
             val entries = r.list(path)
+            if (seq != remoteLoadSeq.get()) return false
             remoteEntries = entries
             remotePath = path
+            remoteRetryPath = null
             selectedRemoteNames = emptySet()
+            connected = true
+            return true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            remoteError = context.userErrorText(e)
+            if (seq == remoteLoadSeq.get()) remoteError = context.userErrorText(e)
+            return false
         } finally {
-            remoteLoading = false
+            if (seq == remoteLoadSeq.get()) remoteLoading = false
         }
     }
 
     suspend fun loadLocal(path: String) {
         val seq = localLoadSeq.incrementAndGet()
+        localRetryPath = path
         localLoading = true
         localError = null
         try {
@@ -269,6 +347,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             if (seq != localLoadSeq.get()) return
             localEntries = entries
             localPath = path
+            localRetryPath = null
             selectedLocalPaths = emptySet()
         } catch (e: CancellationException) {
             throw e
@@ -331,10 +410,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         connectError = null
         try {
             val home = r.connect()
-            connected = true
             val remoteIdentity = r.pendingIdentity()
             pendingCommitNotice = pendingNoticeItems(remoteIdentity).ifEmpty { null }
-            loadRemote(home)
+            if (loadRemote(home)) connected = true
         } catch (e: HostKeyRejectedException) {
             leave()
         } catch (e: CancellationException) {
@@ -355,10 +433,19 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
 
     fun refreshAll() {
-        if (!connected || activeTransfer != null) return
+        if (activeTransfer != null) return
+        val canRemote = connected || remote?.isConnected() == true
+        val canLocal = hasLocalPermission && localRoot != null
+        if (!canRemote && !canLocal) return
         scope.launch {
-            loadRemote(remotePath)
-            if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localPath)
+            if (canRemote) {
+                val refreshPath = remotePath.ifBlank { remoteRetryPath.orEmpty() }
+                if (refreshPath.isNotBlank()) loadRemote(refreshPath)
+            }
+            if (canLocal) {
+                val localRefreshPath = localPath.ifBlank { localRetryPath.orEmpty() }
+                if (localRefreshPath.isNotBlank()) loadLocal(localRefreshPath)
+            }
         }
     }
 
@@ -660,7 +747,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             message = context.getString(R.string.sftp_storage_permission_first)
             return
         }
-        if (activeTransfer != null) return
+        if (activeTransfer != null || transferPreparing) return
         if (!connected) {
             message = context.getString(R.string.sftp_not_connected)
             return
@@ -676,7 +763,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             return
         }
         AppLog.i("SFTP", "uploadSelected count=${entries.size}")
-        val targets = entries.map { it to joinRemotePath(remotePath, sanitizeRemoteChildName(it.name)) }
+        val uploadDir = remotePath
+        val targets = entries.map { it to joinRemotePath(uploadDir, sanitizeRemoteChildName(it.name)) }
         val duplicate = targets.groupBy { it.second }.entries.firstOrNull { it.value.size > 1 }
         if (duplicate != null) {
             message = context.getString(
@@ -729,45 +817,61 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 }
             }
         }
-        scope.launch {
-            val precheck = try {
-                val existing = targets.mapNotNull { (entry, path) -> r.lstat(path)?.let { Triple(entry, path, it) } }
-                val states = existing.mapNotNull { (_, path, stat) ->
-                    if (stat.isLink || stat.isDir) {
-                        null
-                    } else {
-                        r.targetState(path, cancelled = { !scope.isActive }, bestEffortHash = true)?.let { path to it }
+        val startPrecheck: () -> Unit = {
+            transferPreparing = true
+            scope.launch {
+                try {
+                    val precheck = try {
+                        val existing = targets.mapNotNull { (entry, path) -> r.lstat(path)?.let { Triple(entry, path, it) } }
+                        val states = existing.mapNotNull { (_, path, stat) ->
+                            if (stat.isLink || stat.isDir) {
+                                null
+                            } else {
+                                r.targetState(path, cancelled = { !scope.isActive }, bestEffortHash = true)?.let { path to it }
+                            }
+                        }.toMap()
+                        existing to states
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        message = context.getString(R.string.sftp_operation_failed, context.userErrorText(e))
+                        return@launch
                     }
-                }.toMap()
-                existing to states
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                message = context.getString(R.string.sftp_operation_failed, context.userErrorText(e))
-                return@launch
+                    val existing = precheck.first
+                    val linkTarget = existing.firstOrNull { it.third.isLink }
+                    if (linkTarget != null) {
+                        message = context.getString(
+                            R.string.sftp_operation_failed,
+                            "目标是符号链接，已拒绝覆盖：${linkTarget.first.name}",
+                        )
+                        return@launch
+                    }
+                    existingTargets = existing.map { it.second }.toSet()
+                    existingStates = precheck.second
+                    if (existing.isNotEmpty()) {
+                        pendingOverwrite = OverwritePrompt(
+                            name = existing.first().first.name,
+                            count = existing.size,
+                            hasDir = existing.any { it.third.isDir },
+                            unverifiedCount = precheck.second.values.count { it.contentHash == null },
+                            proceed = proceed,
+                        )
+                    } else {
+                        proceed()
+                    }
+                } finally {
+                    transferPreparing = false
+                }
             }
-            val existing = precheck.first
-            val linkTarget = existing.firstOrNull { it.third.isLink }
-            if (linkTarget != null) {
-                message = context.getString(
-                    R.string.sftp_operation_failed,
-                    "目标是符号链接，已拒绝覆盖：${linkTarget.first.name}",
-                )
-                return@launch
-            }
-            existingTargets = existing.map { it.second }.toSet()
-            existingStates = precheck.second
-            if (existing.isNotEmpty()) {
-                pendingOverwrite = OverwritePrompt(
-                    name = existing.first().first.name,
-                    count = existing.size,
-                    hasDir = existing.any { it.third.isDir },
-                    unverifiedCount = precheck.second.values.count { it.contentHash == null },
-                    proceed = proceed,
-                )
-            } else {
-                proceed()
-            }
+        }
+        if (paneLayout != PaneLayout.Both) {
+            pendingDestinationConfirm = DestinationConfirm(
+                uploading = true,
+                destination = uploadDir.ifBlank { "/" },
+                proceed = { startPrecheck() },
+            )
+        } else {
+            startPrecheck()
         }
     }
 
@@ -777,7 +881,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             message = context.getString(R.string.sftp_storage_permission_first)
             return
         }
-        if (activeTransfer != null) return
+        if (activeTransfer != null || transferPreparing) return
         if (!connected) {
             message = context.getString(R.string.sftp_not_connected)
             return
@@ -789,7 +893,8 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         }
         AppLog.i("SFTP", "downloadSelected count=${entries.size}")
         val sourceDir = remotePath
-        val targetDir = File(localPath)
+        val downloadDir = localPath
+        val targetDir = File(downloadDir)
         if (Files.isSymbolicLink(targetDir.toPath())) {
             message = context.getString(R.string.sftp_symlink_dir_unsupported)
             return
@@ -828,28 +933,44 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 }
             }
         }
-        scope.launch {
-            val existing = withContext(Dispatchers.IO) {
-                entries.mapNotNull { entry ->
-                    runCatching { LocalFileTree.findChild(targetDir, entry.name) }.getOrNull()?.let { entry to it }
+        val startPrecheck: () -> Unit = {
+            transferPreparing = true
+            scope.launch {
+                try {
+                    val existing = withContext(Dispatchers.IO) {
+                        entries.mapNotNull { entry ->
+                            runCatching { LocalFileTree.findChild(targetDir, entry.name) }.getOrNull()?.let { entry to it }
+                        }
+                    }
+                    existingNames = existing.map { it.first.name }.toSet()
+                    existingStates = withContext(Dispatchers.IO) {
+                        existing.mapNotNull { (entry, file) ->
+                            if (entry.isDir) null else LocalFileTree.targetState(file)?.let { entry.name to it }
+                        }.toMap()
+                    }
+                    if (existing.isNotEmpty()) {
+                        pendingOverwrite = OverwritePrompt(
+                            name = existing.first().second.name,
+                            count = existing.size,
+                            hasDir = existing.any { it.second.isDirectory },
+                            proceed = proceed,
+                        )
+                    } else {
+                        proceed()
+                    }
+                } finally {
+                    transferPreparing = false
                 }
             }
-            existingNames = existing.map { it.first.name }.toSet()
-            existingStates = withContext(Dispatchers.IO) {
-                existing.mapNotNull { (entry, file) ->
-                    if (entry.isDir) null else LocalFileTree.targetState(file)?.let { entry.name to it }
-                }.toMap()
-            }
-            if (existing.isNotEmpty()) {
-                pendingOverwrite = OverwritePrompt(
-                    name = existing.first().second.name,
-                    count = existing.size,
-                    hasDir = existing.any { it.second.isDirectory },
-                    proceed = proceed,
-                )
-            } else {
-                proceed()
-            }
+        }
+        if (paneLayout != PaneLayout.Both) {
+            pendingDestinationConfirm = DestinationConfirm(
+                uploading = false,
+                destination = downloadDir,
+                proceed = { startPrecheck() },
+            )
+        } else {
+            startPrecheck()
         }
     }
 
@@ -858,6 +979,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
 
     fun deleteSelected() {
+        if (deleteInProgress) {
+            message = context.getString(R.string.sftp_delete_in_progress)
+            return
+        }
         val targets = buildList {
             localEntries.filter { it.path in selectedLocalPaths }.forEach {
                 add(DeleteTarget(Pane.Local, it.path, it.name, it.isDir))
@@ -870,33 +995,55 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
 
     fun performDelete(targets: List<DeleteTarget>) {
+        if (deleteInProgress) {
+            message = context.getString(R.string.sftp_delete_in_progress)
+            return
+        }
+        deleteInProgress = true
         scope.launch {
-            var deleted = 0
-            var failed = 0
-            var firstError: String? = null
-            for (target in targets) {
-                try {
-                    when (target.pane) {
-                        Pane.Local -> withContext(Dispatchers.IO) { LocalFileTree.delete(File(target.id)) }
-                        Pane.Remote -> (remote ?: throw IllegalStateException(context.getString(R.string.sftp_not_connected))).delete(target.id)
+            try {
+                val remoteSessionGen = remote?.sessionGeneration()
+                var deleted = 0
+                var failed = 0
+                var firstError: String? = null
+                var stopped = false
+                for (target in targets) {
+                    if (stopped) {
+                        failed++
+                        continue
                     }
-                    deleted++
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    failed++
-                    if (firstError == null) firstError = context.userErrorText(e)
+                    try {
+                        when (target.pane) {
+                            Pane.Local -> withContext(Dispatchers.IO) { LocalFileTree.delete(File(target.id)) }
+                            Pane.Remote -> {
+                                val r = remote ?: throw IllegalStateException(context.getString(R.string.sftp_not_connected))
+                                if (remoteSessionGen == null || r.sessionGeneration() != remoteSessionGen || !r.isConnected()) {
+                                    stopped = true
+                                    throw IllegalStateException(context.getString(R.string.sftp_not_connected))
+                                }
+                                r.delete(target.id, expectedGeneration = remoteSessionGen)
+                            }
+                        }
+                        deleted++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failed++
+                        if (firstError == null) firstError = context.userErrorText(e)
+                    }
                 }
+                message = when {
+                    failed == 0 -> context.getString(R.string.sftp_deleted_count, deleted)
+                    deleted == 0 -> context.getString(R.string.sftp_operation_failed, firstError.orEmpty())
+                    else -> context.getString(R.string.sftp_delete_partial, deleted, failed, firstError.orEmpty())
+                }
+                selectedLocalPaths = emptySet()
+                selectedRemoteNames = emptySet()
+                runCatching { if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localPath) }
+                runCatching { if (connected) loadRemote(remotePath) }
+            } finally {
+                deleteInProgress = false
             }
-            message = when {
-                failed == 0 -> context.getString(R.string.sftp_deleted_count, deleted)
-                deleted == 0 -> context.getString(R.string.sftp_operation_failed, firstError.orEmpty())
-                else -> context.getString(R.string.sftp_delete_partial, deleted, failed, firstError.orEmpty())
-            }
-            selectedLocalPaths = emptySet()
-            selectedRemoteNames = emptySet()
-            runCatching { if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localPath) }
-            runCatching { if (connected) loadRemote(remotePath) }
         }
     }
 
@@ -909,6 +1056,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
 
     fun requestDelete(target: FileActionTarget) {
+        if (deleteInProgress) {
+            message = context.getString(R.string.sftp_delete_in_progress)
+            return
+        }
         if (target.pane == Pane.Local) {
             if (selectedLocalPaths.size > 1 && target.id in selectedLocalPaths) {
                 deleteSelected()
@@ -968,10 +1119,11 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             message = context.getString(R.string.sftp_chmod_symlink)
             return
         }
+        val remoteSessionGen = remote?.sessionGeneration()
         scope.launch {
             try {
                 (remote ?: throw IllegalStateException(context.getString(R.string.sftp_not_connected)))
-                    .chmod(target.id, mode, uid, gid)
+                    .chmod(target.id, mode, uid, gid, expectedGeneration = remoteSessionGen)
                 lastChmodMode = mode
                 message = context.getString(R.string.sftp_chmod_done, (mode and 0x1FF).toString(8).padStart(3, '0'))
             } catch (e: CancellationException) {
@@ -1003,12 +1155,17 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             return
         }
         if (trimmed == target.oldName) return
+        val remoteSessionGen = remote?.sessionGeneration()
         scope.launch {
             try {
                 when (target.pane) {
                     Pane.Local -> withContext(Dispatchers.IO) { LocalFileTree.rename(File(target.id), trimmed) }
                     Pane.Remote -> (remote ?: throw IllegalStateException(context.getString(R.string.sftp_not_connected)))
-                        .rename(target.id, joinRemotePath(parentRemotePath(target.id), sanitizeRemoteChildName(trimmed)))
+                        .rename(
+                            target.id,
+                            joinRemotePath(parentRemotePath(target.id), sanitizeRemoteChildName(trimmed)),
+                            expectedGeneration = remoteSessionGen,
+                        )
                 }
             } catch (e: Exception) {
                 message = context.getString(R.string.sftp_operation_failed, context.userErrorText(e))
@@ -1028,6 +1185,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         }
         val localDir = localPath
         val remoteDir = remotePath
+        val remoteSessionGen = remote?.sessionGeneration()
         scope.launch {
             try {
                 when (pane) {
@@ -1050,9 +1208,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         val r = remote ?: return@launch
                         val child = sanitizeRemoteChildName(trimmed)
                         if (type == NewEntryType.Folder) {
-                            r.mkdir(joinRemotePath(remoteDir, child))
+                            r.mkdir(joinRemotePath(remoteDir, child), expectedGeneration = remoteSessionGen)
                         } else {
-                            r.createFile(joinRemotePath(remoteDir, child))
+                            r.createFile(joinRemotePath(remoteDir, child), expectedGeneration = remoteSessionGen)
                         }
                         if (connected && remotePath == remoteDir) loadRemote(remoteDir)
                     }
@@ -1086,8 +1244,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                     }
                 }
             }
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .luminPagePadding(horizontal = 12.dp, top = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         LuminPageHeader(
@@ -1095,7 +1252,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             subtitle = conn.name.ifBlank { "${conn.username}@${conn.host}" },
             onBack = { requestBack() },
             actions = {
-                LuminSecondaryButton(onClick = { refreshAll() }, enabled = connected && activeTransfer == null) {
+                LuminSecondaryButton(
+                    onClick = { refreshAll() },
+                    enabled = (connected || remote?.isConnected() == true || (hasLocalPermission && localRoot != null)) && activeTransfer == null,
+                ) {
                     Text(stringResource(R.string.sftp_refresh))
                 }
             },
@@ -1118,10 +1278,37 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                 )
             }
         } else {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LuminChoiceChip(
+                    label = stringResource(R.string.sftp_pane_both),
+                    selected = paneLayout == PaneLayout.Both,
+                    onClick = { paneLayout = PaneLayout.Both },
+                    modifier = Modifier.weight(1f),
+                )
+                LuminChoiceChip(
+                    label = stringResource(R.string.sftp_local),
+                    selected = paneLayout == PaneLayout.Local,
+                    onClick = {
+                        paneLayout = PaneLayout.Local
+                        selectedRemoteNames = emptySet()
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                LuminChoiceChip(
+                    label = stringResource(R.string.sftp_remote),
+                    selected = paneLayout == PaneLayout.Remote,
+                    onClick = {
+                        paneLayout = PaneLayout.Remote
+                        selectedLocalPaths = emptySet()
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
             Row(
                 Modifier.fillMaxWidth().weight(1f),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (paneLayout != PaneLayout.Remote) {
                 Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     PaneHeader(
                         title = stringResource(R.string.sftp_local),
@@ -1151,6 +1338,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             error = localError,
                             empty = localEntries.isEmpty(),
                             modifier = Modifier.fillMaxWidth().weight(1f),
+                            onRetry = {
+                                val retryPath = localRetryPath ?: localPath
+                                if (retryPath.isNotBlank()) scope.launch { loadLocal(retryPath) }
+                            },
                         ) {
                             LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 items(localEntries, key = { it.path }) { entry ->
@@ -1196,13 +1387,15 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         }
                     }
                 }
+                }
 
+                if (paneLayout != PaneLayout.Local) {
                 Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     PaneHeader(
                         title = stringResource(R.string.sftp_remote),
                         path = remotePath.ifBlank { "/" },
                         canGoUp = remotePath.isNotBlank() && remotePath != "/" && activeTransfer == null,
-                        canCreate = connected && activeTransfer == null,
+                        canCreate = connected && remoteError == null && activeTransfer == null,
                         onUp = { remoteUp() },
                         onCreate = { newEntryPane = Pane.Remote },
                     )
@@ -1211,6 +1404,37 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         error = remoteError,
                         empty = remoteEntries.isEmpty(),
                         modifier = Modifier.fillMaxWidth().weight(1f),
+                        onRetry = if (activeTransfer == null && !transferPreparing && !deleteInProgress) {
+                            {
+                                val retryPath = remoteRetryPath ?: remotePath
+                                if (!connecting && retryPath.isNotBlank()) {
+                                    connecting = true
+                                    connectError = null
+                                    scope.launch {
+                                        try {
+                                            val r = remote ?: return@launch
+                                            if (!r.isConnected()) {
+                                                connected = false
+                                                r.connect()
+                                                val remoteIdentity = r.pendingIdentity()
+                                                pendingCommitNotice = pendingNoticeItems(remoteIdentity).ifEmpty { null }
+                                            }
+                                            if (loadRemote(retryPath)) connected = true
+                                        } catch (e: HostKeyRejectedException) {
+                                            leave()
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            remoteError = context.userErrorText(e)
+                                        } finally {
+                                            connecting = false
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            null
+                        },
                     ) {
                         LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             items(remoteEntries, key = { it.name }) { entry ->
@@ -1265,6 +1489,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                             }
                         }
                     }
+                }
                 }
             }
 
@@ -1347,7 +1572,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         var input by remember { mutableStateOf("") }
         Dialog(onDismissRequest = { leave() }) {
             LuminDialogCard {
-                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.padding(18.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(stringResource(R.string.enter_password), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
                     Text(stringResource(R.string.sftp_password_prompt_hint), style = MaterialTheme.typography.bodySmall, color = LuminColors.TextMuted)
                     OutlinedTextField(
@@ -1385,7 +1610,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         var input by remember(target) { mutableStateOf(target.oldName) }
         Dialog(onDismissRequest = { renameTarget = null }) {
             LuminDialogCard {
-                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.padding(18.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(stringResource(R.string.rename), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
                     OutlinedTextField(
                         value = input,
@@ -1449,7 +1674,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         Dialog(onDismissRequest = { chmodTarget = null }) {
             LuminDialogCard {
                 Column(
-                    Modifier.padding(18.dp).verticalScroll(rememberScrollState()),
+                    Modifier.padding(18.dp).imePadding().verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(stringResource(R.string.sftp_chmod_title), style = MaterialTheme.typography.titleLarge, color = LuminColors.TextPrimary)
@@ -1607,7 +1832,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         var input by remember(pane, type) { mutableStateOf("") }
         Dialog(onDismissRequest = { newEntryTarget = null }) {
             LuminDialogCard {
-                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.padding(18.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
                         stringResource(if (type == NewEntryType.File) R.string.sftp_new_file else R.string.sftp_new_folder),
                         style = MaterialTheme.typography.titleLarge,
@@ -1679,6 +1904,22 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             onConfirm = {
                 pendingOverwrite = null
                 prompt.proceed()
+            },
+        )
+    }
+
+    pendingDestinationConfirm?.let { confirm ->
+        ActionConfirmDialog(
+            title = stringResource(if (confirm.uploading) R.string.sftp_upload else R.string.sftp_download),
+            text = stringResource(
+                if (confirm.uploading) R.string.sftp_confirm_upload_destination else R.string.sftp_confirm_download_destination,
+                confirm.destination,
+            ),
+            confirmLabel = stringResource(R.string.sftp_continue),
+            onCancel = { pendingDestinationConfirm = null },
+            onConfirm = {
+                pendingDestinationConfirm = null
+                confirm.proceed()
             },
         )
     }
@@ -1809,7 +2050,7 @@ private fun PaneHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        PaneIconButton("↑", enabled = canGoUp, onClick = onUp)
+        PaneIconButton(Icons.Default.KeyboardArrowUp, stringResource(R.string.sftp_go_up), enabled = canGoUp, onClick = onUp)
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.labelMedium, color = LuminColors.TextSecondary)
             Text(
@@ -1820,22 +2061,23 @@ private fun PaneHeader(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        PaneIconButton("＋", enabled = canCreate, onClick = onCreate)
+        PaneIconButton(Icons.Default.Add, stringResource(R.string.sftp_new_entry), enabled = canCreate, onClick = onCreate)
     }
 }
 
 @Composable
-private fun PaneIconButton(label: String, enabled: Boolean, onClick: () -> Unit) {
-    Text(
-        label,
-        color = if (enabled) LuminColors.Accent else LuminColors.TextMuted,
-        style = MaterialTheme.typography.titleMedium,
-        modifier = Modifier
-            .clip(LuminControlShape)
-            .background(LuminColors.SurfaceSunken)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-    )
+private fun PaneIconButton(icon: ImageVector, contentDescription: String, enabled: Boolean, onClick: () -> Unit) {
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.clip(LuminControlShape).background(LuminColors.SurfaceSunken),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (enabled) LuminColors.Accent else LuminColors.TextMuted,
+        )
+    }
 }
 
 @Composable
@@ -1844,17 +2086,29 @@ private fun PaneContent(
     error: String?,
     empty: Boolean,
     modifier: Modifier = Modifier,
+    onRetry: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     Box(modifier, contentAlignment = Alignment.Center) {
         when {
             loading -> Text(stringResource(R.string.sftp_loading), color = LuminColors.TextMuted)
-            error != null -> Text(
-                error,
-                color = LuminColors.Danger,
-                style = MaterialTheme.typography.bodySmall,
+            error != null -> Column(
                 modifier = Modifier.padding(12.dp),
-            )
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    error,
+                    color = LuminColors.Danger,
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center,
+                )
+                if (onRetry != null) {
+                    LuminSecondaryButton(onClick = onRetry) {
+                        Text(stringResource(R.string.sftp_retry))
+                    }
+                }
+            }
             empty -> LuminEmptyHint(stringResource(R.string.sftp_empty_dir))
             else -> content()
         }
@@ -1924,6 +2178,7 @@ private fun EntryRow(
         Row(
             Modifier
                 .fillMaxWidth()
+                .heightIn(min = 48.dp)
                 .graphicsLayer { translationX = dragOffset }
                 .clip(LuminControlShape)
                 .background(LuminColors.SurfaceSunken)
@@ -1970,11 +2225,17 @@ private fun EntryRow(
                     }
                 }
                 .combinedClickable(enabled = enabled, onClick = onClick, onLongClick = onLongClick)
+                .semantics { this.selected = selected }
                 .padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(if (isDir) "📁" else "📄", style = MaterialTheme.typography.bodyMedium)
+            Icon(
+                imageVector = if (isDir) FolderIcon else FileIcon,
+                contentDescription = stringResource(if (isDir) R.string.sftp_folder else R.string.sftp_file),
+                tint = if (isDir) LuminColors.Accent else LuminColors.TextMuted,
+                modifier = Modifier.size(20.dp),
+            )
             Column(Modifier.weight(1f)) {
                 Text(
                     name,
