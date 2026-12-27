@@ -79,6 +79,7 @@ class SftpRemote(
     private val lifecycleLock = Any()
     private val closed = AtomicBoolean(false)
     @Volatile private var remotePendingIdentity = pendingCommitIdentity(conn, null)
+    @Volatile private var activeRemoteIdentity: String? = null
     private val pendingCommitIdentities = ConcurrentHashMap<String, String>()
     private val sessionGenerationCounter = AtomicInteger(0)
 
@@ -108,7 +109,6 @@ class SftpRemote(
             runCatching { s.disconnect() }
             throw IllegalStateException(text(R.string.sftp_not_connected))
         }
-        remotePendingIdentity = pendingCommitIdentity(conn, hostKeyId(s))
         val ch = try {
             val opened = s.openChannel("sftp") as ChannelSftp
             opened.connect(15000)
@@ -125,6 +125,7 @@ class SftpRemote(
             }
             session = s
             channel = ch
+            remotePendingIdentity = pendingCommitIdentity(conn, hostKeyId(s))
             sessionGenerationCounter.incrementAndGet()
         }
         try {
@@ -148,14 +149,22 @@ class SftpRemote(
 
     private suspend fun <T> withChannel(expectedGeneration: Int? = null, block: (ChannelSftp) -> T): T = withContext(Dispatchers.IO) {
         mutex.withLock {
-            if (expectedGeneration != null && sessionGenerationCounter.get() != expectedGeneration) {
-                throw IllegalStateException(text(R.string.sftp_not_connected))
+            val (ch, identity) = synchronized(lifecycleLock) {
+                if (expectedGeneration != null && sessionGenerationCounter.get() != expectedGeneration) {
+                    throw IllegalStateException(text(R.string.sftp_not_connected))
+                }
+                val current = channel
+                if (closed.get() || current == null || !current.isConnected) {
+                    throw IllegalStateException(text(R.string.sftp_not_connected))
+                }
+                current to remotePendingIdentity
             }
-            val ch = channel
-            if (closed.get() || ch == null || !ch.isConnected) {
-                throw IllegalStateException(text(R.string.sftp_not_connected))
+            activeRemoteIdentity = identity
+            try {
+                block(ch)
+            } finally {
+                activeRemoteIdentity = null
             }
-            block(ch)
         }
     }
 
@@ -927,7 +936,7 @@ class SftpRemote(
         tempPath: String = "",
         note: String = "",
     ): String {
-        val identity = if (side == PENDING_SIDE_LOCAL) PENDING_LOCAL_IDENTITY else remotePendingIdentity
+        val identity = if (side == PENDING_SIDE_LOCAL) PENDING_LOCAL_IDENTITY else activeRemoteIdentity ?: remotePendingIdentity
         val id = UUID.randomUUID().toString()
         // 先标记活动再持久化：新页面在记录落盘后、标记前确认时不会误删尚未完成的提交记录
         LocalStore.markPendingCommitActive(id)
