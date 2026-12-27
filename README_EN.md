@@ -34,20 +34,31 @@ See [VERSIONING.md](VERSIONING.md).
 - Credentials: password, private key (optional passphrase); servers can reference a credential or use custom auth
 - Proxy nodes: SOCKS5 / HTTP / HTTPS (HTTPS may skip self-signed cert checks); per-server proxy node or custom proxy
 - Host key verification: SHA-256 fingerprint on first connect / key change, "accept once" or "accept and save"; optional legacy ssh-rsa host key support
-- Server search, show/hide sensitive fields, clone, copy host/port/password/SSH link
+- Server search (matches server names and group names), show/hide sensitive fields, clone, copy host/port/password/SSH link
 
 **Terminal**
 
 - Built on Termux terminal-emulator
-- In-session toolbar: quick commands, input bar
+- In-session toolbar: two-row shortcut keys (ESC, TAB, CTRL, ALT, arrows, Home/End, PgUp/PgDn, FN toggles F1–F12, CTRL+C), quick commands, input bar, file manager entry
+- Sticky CTRL / ALT modifiers; multi-line input bar
 - Long-press menu: copy from screen selection, copy whole session, paste, save/share transcript, keep screen on, open link
 - Adjustable font size (settings or volume keys); dark / light / system theme
 - Background sessions: up to 5 sessions kept alive via a foreground notification service
+- Connection page shows the raw JSch connection log; connection/auth failure dialogs keep the page background
+
+**File manager**
+
+- SFTP file manager: local / remote dual-pane or single-pane browsing, upload, download, create file/folder, rename, delete (multi-select), change permissions and owner/group
+- File editor: syntax highlighting; verifies target changes and preserves original owner/permissions on save; reload or overwrite on conflict
+- Transfer progress and cancellation, overwrite confirmation; pending-commit records for interrupted transfers/renames/permission changes are kept for review and cleanup
+- SFTP host key verification; retry reconnect after disconnects; unsaved passwords are used for the current session only
+- Local file management requires all-files access permission
 
 **Quick commands**
 
 - Commands and folders, drag-and-drop reordering; `[p#1 name]` parameter placeholders (prompted on send)
 - Optional auto-enter after sending
+- Search in the quick command picker and manager, matching folder paths while keeping hierarchy
 
 **Sync & data**
 
@@ -58,6 +69,7 @@ See [VERSIONING.md](VERSIONING.md).
 
 **Other**
 
+- UI: unified safe-area and bottom padding for gesture navigation
 - Languages: Simplified Chinese / English
 - Update check (GitHub Releases, released independently from desktop)
 - Diagnostics log: toggle, size, share, clear
