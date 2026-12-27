@@ -24,6 +24,7 @@ import java.util.UUID
 import java.util.Vector
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 data class RemoteEntry(
     val name: String,
@@ -79,8 +80,11 @@ class SftpRemote(
     private val closed = AtomicBoolean(false)
     @Volatile private var remotePendingIdentity = pendingCommitIdentity(conn, null)
     private val pendingCommitIdentities = ConcurrentHashMap<String, String>()
+    private val sessionGenerationCounter = AtomicInteger(0)
 
     fun pendingIdentity(): String = remotePendingIdentity
+
+    fun sessionGeneration(): Int = sessionGenerationCounter.get()
 
     private fun text(id: Int, vararg args: Any): String = resolveText(id, args)
 
@@ -121,6 +125,7 @@ class SftpRemote(
             }
             session = s
             channel = ch
+            sessionGenerationCounter.incrementAndGet()
         }
         try {
             val initial = conn.fileManagerInitPath.trim()
@@ -672,7 +677,10 @@ class SftpRemote(
         }
     }
 
-    suspend fun delete(path: String) = withChannel { ch ->
+    suspend fun delete(path: String, expectedGeneration: Int? = null) = withChannel { ch ->
+        if (expectedGeneration != null && sessionGenerationCounter.get() != expectedGeneration) {
+            throw IllegalStateException(text(R.string.sftp_not_connected))
+        }
         if (path.isBlank() || path == "/") throw IllegalArgumentException("不能删除根目录")
         deleteRecursive(ch, path)
     }

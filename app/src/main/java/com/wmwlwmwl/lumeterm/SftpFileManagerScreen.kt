@@ -238,6 +238,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     val transferRef = remember { AtomicReference<TransferProgress?>(null) }
     var activeTransfer by remember { mutableStateOf<TransferProgress?>(null) }
     var transferPreparing by remember { mutableStateOf(false) }
+    var deleteInProgress by remember { mutableStateOf(false) }
     var transferName by remember { mutableStateOf("") }
     var transferUploading by remember { mutableStateOf(true) }
     var transferTick by remember { mutableStateOf(0L) }
@@ -735,7 +736,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             message = context.getString(R.string.sftp_storage_permission_first)
             return
         }
-        if (activeTransfer != null) return
+        if (activeTransfer != null || transferPreparing) return
         if (!connected) {
             message = context.getString(R.string.sftp_not_connected)
             return
@@ -869,7 +870,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             message = context.getString(R.string.sftp_storage_permission_first)
             return
         }
-        if (activeTransfer != null) return
+        if (activeTransfer != null || transferPreparing) return
         if (!connected) {
             message = context.getString(R.string.sftp_not_connected)
             return
@@ -979,33 +980,52 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
 
     fun performDelete(targets: List<DeleteTarget>) {
+        if (deleteInProgress) return
+        deleteInProgress = true
         scope.launch {
-            var deleted = 0
-            var failed = 0
-            var firstError: String? = null
-            for (target in targets) {
-                try {
-                    when (target.pane) {
-                        Pane.Local -> withContext(Dispatchers.IO) { LocalFileTree.delete(File(target.id)) }
-                        Pane.Remote -> (remote ?: throw IllegalStateException(context.getString(R.string.sftp_not_connected))).delete(target.id)
+            try {
+                val remoteSessionGen = remote?.sessionGeneration()
+                var deleted = 0
+                var failed = 0
+                var firstError: String? = null
+                var stopped = false
+                for (target in targets) {
+                    if (stopped) {
+                        failed++
+                        continue
                     }
-                    deleted++
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    failed++
-                    if (firstError == null) firstError = context.userErrorText(e)
+                    try {
+                        when (target.pane) {
+                            Pane.Local -> withContext(Dispatchers.IO) { LocalFileTree.delete(File(target.id)) }
+                            Pane.Remote -> {
+                                val r = remote ?: throw IllegalStateException(context.getString(R.string.sftp_not_connected))
+                                if (remoteSessionGen == null || r.sessionGeneration() != remoteSessionGen || !r.isConnected()) {
+                                    stopped = true
+                                    throw IllegalStateException(context.getString(R.string.sftp_not_connected))
+                                }
+                                r.delete(target.id, expectedGeneration = remoteSessionGen)
+                            }
+                        }
+                        deleted++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failed++
+                        if (firstError == null) firstError = context.userErrorText(e)
+                    }
                 }
+                message = when {
+                    failed == 0 -> context.getString(R.string.sftp_deleted_count, deleted)
+                    deleted == 0 -> context.getString(R.string.sftp_operation_failed, firstError.orEmpty())
+                    else -> context.getString(R.string.sftp_delete_partial, deleted, failed, firstError.orEmpty())
+                }
+                selectedLocalPaths = emptySet()
+                selectedRemoteNames = emptySet()
+                runCatching { if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localPath) }
+                runCatching { if (connected) loadRemote(remotePath) }
+            } finally {
+                deleteInProgress = false
             }
-            message = when {
-                failed == 0 -> context.getString(R.string.sftp_deleted_count, deleted)
-                deleted == 0 -> context.getString(R.string.sftp_operation_failed, firstError.orEmpty())
-                else -> context.getString(R.string.sftp_delete_partial, deleted, failed, firstError.orEmpty())
-            }
-            selectedLocalPaths = emptySet()
-            selectedRemoteNames = emptySet()
-            runCatching { if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localPath) }
-            runCatching { if (connected) loadRemote(remotePath) }
         }
     }
 
@@ -1352,7 +1372,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         error = remoteError,
                         empty = remoteEntries.isEmpty(),
                         modifier = Modifier.fillMaxWidth().weight(1f),
-                        onRetry = if (activeTransfer == null && !transferPreparing) {
+                        onRetry = if (activeTransfer == null && !transferPreparing && !deleteInProgress) {
                             {
                                 val retryPath = remoteRetryPath ?: remotePath
                                 if (retryPath.isNotBlank()) scope.launch {
