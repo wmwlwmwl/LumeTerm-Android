@@ -433,11 +433,19 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
 
     fun refreshAll() {
-        if (activeTransfer != null || (!connected && remote?.isConnected() != true)) return
+        if (activeTransfer != null) return
+        val canRemote = connected || remote?.isConnected() == true
+        val canLocal = hasLocalPermission && localRoot != null
+        if (!canRemote && !canLocal) return
         scope.launch {
-            val refreshPath = remotePath.ifBlank { remoteRetryPath.orEmpty() }
-            if (refreshPath.isNotBlank()) loadRemote(refreshPath)
-            if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localRetryPath ?: localPath)
+            if (canRemote) {
+                val refreshPath = remotePath.ifBlank { remoteRetryPath.orEmpty() }
+                if (refreshPath.isNotBlank()) loadRemote(refreshPath)
+            }
+            if (canLocal) {
+                val localRefreshPath = localPath.ifBlank { localRetryPath.orEmpty() }
+                if (localRefreshPath.isNotBlank()) loadLocal(localRefreshPath)
+            }
         }
     }
 
@@ -1171,6 +1179,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         }
         val localDir = localPath
         val remoteDir = remotePath
+        val remoteSessionGen = remote?.sessionGeneration()
         scope.launch {
             try {
                 when (pane) {
@@ -1193,9 +1202,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         val r = remote ?: return@launch
                         val child = sanitizeRemoteChildName(trimmed)
                         if (type == NewEntryType.Folder) {
-                            r.mkdir(joinRemotePath(remoteDir, child))
+                            r.mkdir(joinRemotePath(remoteDir, child), expectedGeneration = remoteSessionGen)
                         } else {
-                            r.createFile(joinRemotePath(remoteDir, child))
+                            r.createFile(joinRemotePath(remoteDir, child), expectedGeneration = remoteSessionGen)
                         }
                         if (connected && remotePath == remoteDir) loadRemote(remoteDir)
                     }
@@ -1237,7 +1246,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             subtitle = conn.name.ifBlank { "${conn.username}@${conn.host}" },
             onBack = { requestBack() },
             actions = {
-                LuminSecondaryButton(onClick = { refreshAll() }, enabled = (connected || remote?.isConnected() == true) && activeTransfer == null) {
+                LuminSecondaryButton(
+                    onClick = { refreshAll() },
+                    enabled = (connected || remote?.isConnected() == true || (hasLocalPermission && localRoot != null)) && activeTransfer == null,
+                ) {
                     Text(stringResource(R.string.sftp_refresh))
                 }
             },
@@ -1377,7 +1389,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         title = stringResource(R.string.sftp_remote),
                         path = remotePath.ifBlank { "/" },
                         canGoUp = remotePath.isNotBlank() && remotePath != "/" && activeTransfer == null,
-                        canCreate = connected && activeTransfer == null,
+                        canCreate = connected && remoteError == null && activeTransfer == null,
                         onUp = { remoteUp() },
                         onCreate = { newEntryPane = Pane.Remote },
                     )

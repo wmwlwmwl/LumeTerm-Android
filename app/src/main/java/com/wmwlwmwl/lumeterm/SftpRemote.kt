@@ -360,7 +360,7 @@ class SftpRemote(
         }
     }
 
-    suspend fun mkdir(path: String) = withChannel { ch ->
+    suspend fun mkdir(path: String, expectedGeneration: Int? = null) = withChannel(expectedGeneration) { ch ->
         val name = path.substringAfterLast('/')
         val parent = parentRemotePath(path)
         val resolvedParent = runCatching { ch.realpath(parent) }.getOrDefault(parent)
@@ -371,7 +371,7 @@ class SftpRemote(
         ensureRemoteDirs(ch, path, exclusive)
     }
 
-    suspend fun createFile(path: String) = withChannel { ch ->
+    suspend fun createFile(path: String, expectedGeneration: Int? = null) = withChannel(expectedGeneration) { ch ->
         val name = path.substringAfterLast('/')
         val parent = parentRemotePath(path)
         val resolvedParent = runCatching { ch.realpath(parent) }.getOrDefault(parent)
