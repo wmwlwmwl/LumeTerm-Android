@@ -312,23 +312,25 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         onBack()
     }
 
-    suspend fun loadRemote(path: String) {
-        val r = remote ?: return
+    suspend fun loadRemote(path: String): Boolean {
+        val r = remote ?: return false
         val seq = remoteLoadSeq.incrementAndGet()
         remoteRetryPath = path
         remoteLoading = true
         remoteError = null
         try {
             val entries = r.list(path)
-            if (seq != remoteLoadSeq.get()) return
+            if (seq != remoteLoadSeq.get()) return false
             remoteEntries = entries
             remotePath = path
             remoteRetryPath = null
             selectedRemoteNames = emptySet()
+            return true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (seq == remoteLoadSeq.get()) remoteError = context.userErrorText(e)
+            return false
         } finally {
             if (seq == remoteLoadSeq.get()) remoteLoading = false
         }
@@ -407,10 +409,9 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
         connectError = null
         try {
             val home = r.connect()
-            connected = true
             val remoteIdentity = r.pendingIdentity()
             pendingCommitNotice = pendingNoticeItems(remoteIdentity).ifEmpty { null }
-            loadRemote(home)
+            if (loadRemote(home)) connected = true
         } catch (e: HostKeyRejectedException) {
             leave()
         } catch (e: CancellationException) {
@@ -968,6 +969,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
 
     fun deleteSelected() {
+        if (deleteInProgress) {
+            message = context.getString(R.string.sftp_delete_in_progress)
+            return
+        }
         val targets = buildList {
             localEntries.filter { it.path in selectedLocalPaths }.forEach {
                 add(DeleteTarget(Pane.Local, it.path, it.name, it.isDir))
@@ -980,7 +985,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
 
     fun performDelete(targets: List<DeleteTarget>) {
-        if (deleteInProgress) return
+        if (deleteInProgress) {
+            message = context.getString(R.string.sftp_delete_in_progress)
+            return
+        }
         deleteInProgress = true
         scope.launch {
             try {
@@ -1038,6 +1046,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
 
     fun requestDelete(target: FileActionTarget) {
+        if (deleteInProgress) {
+            message = context.getString(R.string.sftp_delete_in_progress)
+            return
+        }
         if (target.pane == Pane.Local) {
             if (selectedLocalPaths.size > 1 && target.id in selectedLocalPaths) {
                 deleteSelected()
@@ -1375,30 +1387,29 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                         onRetry = if (activeTransfer == null && !transferPreparing && !deleteInProgress) {
                             {
                                 val retryPath = remoteRetryPath ?: remotePath
-                                if (retryPath.isNotBlank()) scope.launch {
-                                    val r = remote ?: return@launch
-                                    if (!r.isConnected()) {
-                                        connecting = true
-                                        connected = false
-                                        connectError = null
+                                if (!connecting && retryPath.isNotBlank()) {
+                                    connecting = true
+                                    connected = false
+                                    connectError = null
+                                    scope.launch {
                                         try {
-                                            r.connect()
-                                            connected = true
-                                            val remoteIdentity = r.pendingIdentity()
-                                            pendingCommitNotice = pendingNoticeItems(remoteIdentity).ifEmpty { null }
+                                            val r = remote ?: return@launch
+                                            if (!r.isConnected()) {
+                                                r.connect()
+                                                val remoteIdentity = r.pendingIdentity()
+                                                pendingCommitNotice = pendingNoticeItems(remoteIdentity).ifEmpty { null }
+                                            }
+                                            if (loadRemote(retryPath)) connected = true
                                         } catch (e: HostKeyRejectedException) {
                                             leave()
-                                            return@launch
                                         } catch (e: CancellationException) {
                                             throw e
                                         } catch (e: Exception) {
                                             connectError = context.userErrorText(e)
-                                            return@launch
                                         } finally {
                                             connecting = false
                                         }
                                     }
-                                    loadRemote(retryPath)
                                 }
                             }
                         } else {

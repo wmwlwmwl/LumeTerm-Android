@@ -146,8 +146,11 @@ class SftpRemote(
         !closed.get() && channel?.isConnected == true && session?.isConnected == true
     }
 
-    private suspend fun <T> withChannel(block: (ChannelSftp) -> T): T = withContext(Dispatchers.IO) {
+    private suspend fun <T> withChannel(expectedGeneration: Int? = null, block: (ChannelSftp) -> T): T = withContext(Dispatchers.IO) {
         mutex.withLock {
+            if (expectedGeneration != null && sessionGenerationCounter.get() != expectedGeneration) {
+                throw IllegalStateException(text(R.string.sftp_not_connected))
+            }
             val ch = channel
             if (closed.get() || ch == null || !ch.isConnected) {
                 throw IllegalStateException(text(R.string.sftp_not_connected))
@@ -677,10 +680,7 @@ class SftpRemote(
         }
     }
 
-    suspend fun delete(path: String, expectedGeneration: Int? = null) = withChannel { ch ->
-        if (expectedGeneration != null && sessionGenerationCounter.get() != expectedGeneration) {
-            throw IllegalStateException(text(R.string.sftp_not_connected))
-        }
+    suspend fun delete(path: String, expectedGeneration: Int? = null) = withChannel(expectedGeneration) { ch ->
         if (path.isBlank() || path == "/") throw IllegalArgumentException("不能删除根目录")
         deleteRecursive(ch, path)
     }

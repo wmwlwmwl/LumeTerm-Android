@@ -465,6 +465,7 @@ Local data is unaffected.</string>
     <string name="sftp_delete_confirm_multi_files">Delete the %1$d selected files?</string>
     <string name="sftp_delete_confirm_multi">Delete the %1$d selected items? Folders and their contents will be removed.</string>
     <string name="sftp_deleted_count">Deleted %1$d items</string>
+    <string name="sftp_delete_in_progress">Deleting, please wait</string>
     <string name="sftp_delete_partial">Deleted %1$d items, %2$d failed: %3$s</string>
     <string name="sftp_overwrite_title">Target already exists</string>
     <string name="sftp_overwrite_message">%1$s already exists. Continuing will overwrite files with the same name.</string>
