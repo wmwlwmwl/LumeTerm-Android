@@ -16,9 +16,9 @@ class HomeSearchTest {
 
     @Test
     fun serverSearchMatchesGroupName() {
-        val conn = Connection(id = "1", name = "广州", host = "10.0.0.1", username = "root", group = "华为云")
-        assertTrue(connectionMatchesSearch(conn, "华为"))
-        assertTrue(connectionMatchesSearch(conn, "广州"))
+        val conn = Connection(id = "1", name = "服务器", host = "10.0.0.1", username = "root", group = "分组1")
+        assertTrue(connectionMatchesSearch(conn, "分组"))
+        assertTrue(connectionMatchesSearch(conn, "服务器"))
         assertTrue(connectionMatchesSearch(conn, "10.0.0.1"))
         assertTrue(connectionMatchesSearch(conn, "root"))
         assertFalse(connectionMatchesSearch(conn, "不存在"))

@@ -433,9 +433,10 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
     }
 
     fun refreshAll() {
-        if (!connected || activeTransfer != null) return
+        if (activeTransfer != null || (!connected && remote?.isConnected() != true)) return
         scope.launch {
-            loadRemote(remoteRetryPath ?: remotePath)
+            val refreshPath = remotePath.ifBlank { remoteRetryPath.orEmpty() }
+            if (refreshPath.isNotBlank()) loadRemote(refreshPath)
             if (hasLocalPermission && localPath.isNotBlank()) loadLocal(localRetryPath ?: localPath)
         }
     }
@@ -1236,7 +1237,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             subtitle = conn.name.ifBlank { "${conn.username}@${conn.host}" },
             onBack = { requestBack() },
             actions = {
-                LuminSecondaryButton(onClick = { refreshAll() }, enabled = connected && activeTransfer == null) {
+                LuminSecondaryButton(onClick = { refreshAll() }, enabled = (connected || remote?.isConnected() == true) && activeTransfer == null) {
                     Text(stringResource(R.string.sftp_refresh))
                 }
             },
@@ -1390,12 +1391,12 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                                 val retryPath = remoteRetryPath ?: remotePath
                                 if (!connecting && retryPath.isNotBlank()) {
                                     connecting = true
-                                    connected = false
                                     connectError = null
                                     scope.launch {
                                         try {
                                             val r = remote ?: return@launch
                                             if (!r.isConnected()) {
+                                                connected = false
                                                 r.connect()
                                                 val remoteIdentity = r.pendingIdentity()
                                                 pendingCommitNotice = pendingNoticeItems(remoteIdentity).ifEmpty { null }
@@ -1406,7 +1407,7 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
                                         } catch (e: CancellationException) {
                                             throw e
                                         } catch (e: Exception) {
-                                            connectError = context.userErrorText(e)
+                                            remoteError = context.userErrorText(e)
                                         } finally {
                                             connecting = false
                                         }
