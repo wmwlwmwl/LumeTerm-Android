@@ -1119,10 +1119,11 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             message = context.getString(R.string.sftp_chmod_symlink)
             return
         }
+        val remoteSessionGen = remote?.sessionGeneration()
         scope.launch {
             try {
                 (remote ?: throw IllegalStateException(context.getString(R.string.sftp_not_connected)))
-                    .chmod(target.id, mode, uid, gid)
+                    .chmod(target.id, mode, uid, gid, expectedGeneration = remoteSessionGen)
                 lastChmodMode = mode
                 message = context.getString(R.string.sftp_chmod_done, (mode and 0x1FF).toString(8).padStart(3, '0'))
             } catch (e: CancellationException) {
@@ -1154,12 +1155,17 @@ fun SftpFileManagerScreen(store: LocalStore, conn: Connection, onBack: () -> Uni
             return
         }
         if (trimmed == target.oldName) return
+        val remoteSessionGen = remote?.sessionGeneration()
         scope.launch {
             try {
                 when (target.pane) {
                     Pane.Local -> withContext(Dispatchers.IO) { LocalFileTree.rename(File(target.id), trimmed) }
                     Pane.Remote -> (remote ?: throw IllegalStateException(context.getString(R.string.sftp_not_connected)))
-                        .rename(target.id, joinRemotePath(parentRemotePath(target.id), sanitizeRemoteChildName(trimmed)))
+                        .rename(
+                            target.id,
+                            joinRemotePath(parentRemotePath(target.id), sanitizeRemoteChildName(trimmed)),
+                            expectedGeneration = remoteSessionGen,
+                        )
                 }
             } catch (e: Exception) {
                 message = context.getString(R.string.sftp_operation_failed, context.userErrorText(e))

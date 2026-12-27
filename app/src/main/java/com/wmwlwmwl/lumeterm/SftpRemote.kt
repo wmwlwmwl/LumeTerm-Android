@@ -427,7 +427,7 @@ class SftpRemote(
             }?.substringBefore(':')
     }.getOrNull()
 
-    suspend fun chmod(path: String, mode: Int, uid: Int? = null, gid: Int? = null) = withChannel { ch ->
+    suspend fun chmod(path: String, mode: Int, uid: Int? = null, gid: Int? = null, expectedGeneration: Int? = null) = withChannel(expectedGeneration) { ch ->
         if (mode !in 0..0x1FF) throw IOException("无效权限：${mode.toString(8)}")
         val attrs = lstatOrNull(ch, path) ?: throw IOException("文件不存在")
         if (attrs.isLink) throw IOException("不支持修改符号链接权限")
@@ -538,7 +538,7 @@ class SftpRemote(
         removePendingCommit(commitId)
     }
 
-    suspend fun rename(oldPath: String, newPath: String) = withChannel { ch ->
+    suspend fun rename(oldPath: String, newPath: String, expectedGeneration: Int? = null) = withChannel(expectedGeneration) { ch ->
         val oldAttrs = lstatOrNull(ch, oldPath) ?: throw IOException("文件不存在")
         val newName = newPath.substringAfterLast('/')
         if (oldAttrs.isLink) throw IOException("不支持重命名符号链接：${oldPath.substringAfterLast('/')}")
@@ -950,8 +950,9 @@ class SftpRemote(
         tempPath: String = "",
         note: String = "",
     ): Boolean = runCatching {
+        val identity = pendingCommitIdentities[commitId] ?: remotePendingIdentity
         store.updatePendingCommit(
-            remotePendingIdentity,
+            identity,
             PendingCommit(commitId, PENDING_SIDE_REMOTE, target, oldPath, tempPath, note),
         )
     }.getOrDefault(false)
