@@ -41,7 +41,7 @@ See [VERSIONING.md](VERSIONING.md).
 - Built on Termux terminal-emulator
 - In-session toolbar: two-row shortcut keys (ESC, TAB, CTRL, ALT, arrows, Home/End, PgUp/PgDn, FN toggles F1–F12, CTRL+C), quick commands, input bar, file manager entry
 - Sticky CTRL / ALT modifiers; multi-line input bar
-- Long-press menu: copy from screen selection, copy whole session, paste, save/share transcript, keep screen on, open link
+- Long-press text selection: green highlight with start/end handles and a Copy / Paste / Select all / More toolbar; More menu keeps whole-session copy, save/share transcript, keep screen on and clear
 - Adjustable font size (settings or volume keys); dark / light / system theme
 - Background sessions: up to 5 sessions kept alive via a foreground notification service
 - Connection page shows the raw JSch connection log; connection/auth failure dialogs keep the page background

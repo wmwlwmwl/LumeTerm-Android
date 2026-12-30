@@ -45,19 +45,19 @@ fun stringIndexToColumn(text: String, index: Int): Int {
     return col
 }
 
-/** 终端列（0-based）→ 不大于该列的最右字符串下标（用于点击命中）。 */
+/** 终端列（0-based）→ 占用该列的码点起始下标；零宽组合符跟随前一单元格，不单独占列。 */
 fun columnToStringIndex(text: String, column: Int): Int {
     if (text.isEmpty() || column <= 0) return 0
     var col = 0
     var i = 0
     while (i < text.length) {
         val cp = text.codePointAt(i)
-        val w = WcWidth.width(cp)
-        val advance = if (w > 0) w else 0
-        if (column < col + advance) return i
-        col += advance
+        val width = WcWidth.width(cp)
+        if (width > 0) {
+            if (column < col + width) return i
+            col += width
+        }
         i += Character.charCount(cp)
-        if (column <= col) return i.coerceAtMost(text.length)
     }
     return text.length
 }

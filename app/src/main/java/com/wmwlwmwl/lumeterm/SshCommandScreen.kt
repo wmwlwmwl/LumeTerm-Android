@@ -253,7 +253,10 @@ fun SshCommandScreen(store: LocalStore, conn: Connection, requestedSessionId: St
             )
         }
     }
-    BackHandler(enabled = true) { confirmExit() }
+    BackHandler(enabled = true) {
+        if (stateRef.terminal?.cancelSelection() == true) return@BackHandler
+        confirmExit()
+    }
     val showAuthFailedPrompt = {
         connectionPromptOpen = true
         val input = EditText(context).apply {
