@@ -375,9 +375,9 @@ Local data is unaffected.</string>
     <string name="connected">Connected</string>
     <string name="auth_failed_retry_password">Authentication failed. Re-enter the password.</string>
     <string name="connection_failed_detail">Connection failed: %1$s</string>
-    <string name="copy_start_hint">Drag the cursor to the start of the selection</string>
-    <string name="copy_end_hint">Now drag the cursor to the end of the selection</string>
-    <string name="copy_from_screen">Copy from screen</string>
+    <string name="terminal_select_all">Select all</string>
+    <string name="terminal_copied_chars">Copied %1$d characters</string>
+    <string name="terminal_nothing_selected">No text selected</string>
     <string name="copy_whole_session">Copy whole session</string>
     <string name="paste">Paste</string>
     <string name="save_transcript">Save transcript</string>

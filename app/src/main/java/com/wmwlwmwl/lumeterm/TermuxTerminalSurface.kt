@@ -10,8 +10,10 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -52,12 +54,23 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     private var emulator: TerminalEmulator? = null
     private var topRow = 0
     private var lastY = 0f
-    private var downAt = 0L
     private var downX = 0f
     private var downY = 0f
-    private var copyScreenStep = 0
-    private var selectionStart: Pair<Int, Int>? = null
-    private var selectionEnd: Pair<Int, Int>? = null
+    private enum class SelectionBarAction { COPY, PASTE, SELECT_ALL, MORE }
+    private var selectionMode = false
+    private var selection: TerminalSelection? = null
+    private var selectionAnchor: TerminalCell? = null
+    private var draggingHandle: SelectionHandle? = null
+    private var selectionDragMoved = false
+    private var pendingOutsideSelection = false
+    private var pendingInsideTap = false
+    private var barPressedAction: SelectionBarAction? = null
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private var autoScrollRunnable: Runnable? = null
+    private var longPressRunnable: Runnable? = null
+    private var longPressWord: TerminalSelection? = null
+    private val selectionBarRects = HashMap<SelectionBarAction, RectF>()
     /** 选择文本对话框打开时：冻结自动滚到底，且对话框只用打开瞬间的快照 */
     private var selectTextDialogOpen = false
     /** 原生 AlertDialog 会钉住 View/Context；页面销毁前必须全部 dismiss */
@@ -106,6 +119,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                     renderer.render(current, snapshotCanvas, topRow, -1, -1, -1, -1)
                     resizeSnapshot = snapshot
                 }
+                if (selectionMode) exitSelectionMode()
                 resizeRedrawPending = true
                 resizeStartedAtMs = System.currentTimeMillis()
                 resizeOutputBytes = 0
@@ -128,20 +142,20 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     private var surfaceBackgroundColor: Int = Color.rgb(10, 14, 20)
     private var defaultForegroundColor: Int = Color.rgb(234, 240, 247)
     private var defaultCursorColor: Int = Color.rgb(77, 158, 255)
-    private val selectionPaint = Paint().apply { color = Color.argb(110, 244, 67, 54) }
+    private val selectionPaint = Paint().apply { color = Color.argb(120, 46, 125, 91) }
+    private val selectionHandlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(60, 140, 106) }
+    private val selectionBarBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(250, 245, 245, 245) }
+    private val selectionBarTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(30, 30, 30)
+        textAlign = Paint.Align.CENTER
+        textSize = 12f * resources.displayMetrics.density
+    }
     // 链接高亮：只画细下划线，不铺底（铺底会挡字）
     private val linkUnderlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(77, 158, 255)
         strokeWidth = 1.25f * resources.displayMetrics.density
         style = Paint.Style.STROKE
     }
-    private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textAlign = Paint.Align.CENTER
-        textSize = 32f
-        typeface = Typeface.DEFAULT_BOLD
-    }
-    private val copyHintPaint = Paint()
     /** 链接扫描结果缓存：输出/滚动/改尺寸/改字号才失效，onDraw 每帧不再重算 */
     private data class CachedLink(val visRow: Int, val col0: Int, val col1: Int)
     private val cachedLinks = ArrayList<CachedLink>()
@@ -169,6 +183,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     /** Compose 页面 dispose / 会话切换时调用，避免原生对话框泄漏 Activity */
     fun dismissUiDialogs() {
         selectTextDialogOpen = false
+        exitSelectionMode()
         activeDialogs.toList().forEach { runCatching { it.dismiss() } }
         activeDialogs.clear()
     }
@@ -194,6 +209,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         if (current == null) {
             requestLayout()
         } else {
+            if (selectionMode) exitSelectionMode()
             // 改字号是单次操作（非动画），立即生效更跟手；
             // 但要丢掉待处理的防抖，否则旧行列会把这次覆盖回去
             removeCallbacks(applyResize)
@@ -261,7 +277,27 @@ class TermuxTerminalSurface(context: Context) : View(context) {
             }
         }
         linksDirty = true
-        if (!selectTextDialogOpen) topRow = 0
+        val scrollDelta = current.getScrollCounter()
+        if (scrollDelta != 0) current.clearScrollCounter()
+        val activeSelection = selection
+        if (selectionMode && activeSelection != null) {
+            if (scrollDelta != 0) {
+                val activeRows = current.screen.activeTranscriptRows
+                val minRow = -activeRows
+                val maxRow = current.mRows - 1
+                val shifted = activeSelection.shiftedRows(-scrollDelta)
+                val shiftedAnchor = selectionAnchor?.let { it.copy(row = it.row - scrollDelta) }
+                if (shifted.start.row < minRow || shifted.end.row > maxRow || (shiftedAnchor != null && shiftedAnchor.row < minRow)) {
+                    exitSelectionMode()
+                } else {
+                    selection = shifted
+                    selectionAnchor = shiftedAnchor
+                    topRow = (topRow - scrollDelta).coerceIn(minRow, 0)
+                }
+            }
+        } else if (!selectTextDialogOpen) {
+            topRow = 0
+        }
         if (resizeRedrawPending) {
             // 初始等待 600ms；之后每批输出后再等 150ms。
             // 600ms 覆盖 SSH WINCH 异步发送的延迟，避免远端尚未收到 WINCH 就提前显示旧缓冲区。
@@ -311,6 +347,10 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        stopAutoScroll()
+        cancelPendingLongPress()
+        selectionMode = false
+        selectionBarRects.clear()
         removeCallbacks(applyResize)
         removeCallbacks(drawAfterResize)
         removeCallbacks(forceResizeRelease)
@@ -333,7 +373,8 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         renderer.render(current, canvas, topRow, -1, -1, -1, -1)
         drawLinkHighlights(canvas, current)
         drawSelection(canvas)
-        drawCopyHint(canvas)
+        drawSelectionHandles(canvas)
+        drawSelectionBar(canvas)
     }
 
     /**
@@ -430,30 +471,71 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     }
 
     private fun drawSelection(canvas: Canvas) {
-        val start = selectionStart ?: return
-        val end = selectionEnd ?: start
-        val startRow = minOf(start.second, end.second)
-        val endRow = maxOf(start.second, end.second)
-        val left = 0f
-        val right = width.toFloat()
+        val current = emulator ?: return
+        val selected = selection?.normalized() ?: return
         val step = renderer.fontLineSpacing.toFloat()
-        // 选区与触摸坐标一致：从 0 起按行高步进（TerminalView.getPointY 同理）
-        for (row in startRow..endRow) {
-            val y = (row - topRow) * step
-            if (y + step >= 0 && y <= height) {
-                canvas.drawRect(left, y, right, y + step, selectionPaint)
-            }
+        val fontWidth = renderer.fontWidth
+        if (step <= 0f || fontWidth <= 0f) return
+        for (range in selected.highlightRanges(current.mColumns)) {
+            val visRow = range.row - topRow
+            if (visRow < 0 || visRow >= current.mRows) continue
+            val y = visRow * step
+            canvas.drawRect(range.startCol * fontWidth, y, range.endColExclusive * fontWidth, y + step, selectionPaint)
         }
     }
 
-    private fun drawCopyHint(canvas: Canvas) {
-        if (copyScreenStep == 0) return
-        val barColor = if (copyScreenStep == 1) Color.rgb(244, 67, 54) else Color.rgb(76, 175, 80)
-        val text = context.getString(if (copyScreenStep == 1) R.string.copy_start_hint else R.string.copy_end_hint)
-        val top = height - 56f
-        copyHintPaint.color = barColor
-        canvas.drawRect(0f, top, width.toFloat(), height.toFloat(), copyHintPaint)
-        canvas.drawText(text, width / 2f, top + 37f, hintPaint)
+    private fun drawSelectionHandles(canvas: Canvas) {
+        val selected = selection?.normalized() ?: return
+        val radius = 7f * resources.displayMetrics.density
+        val start = handleCenter(selected.start, isEnd = false)
+        val end = handleCenter(selected.end, isEnd = true)
+        canvas.drawCircle(start.first, start.second, radius, selectionHandlePaint)
+        canvas.drawCircle(end.first, end.second, radius, selectionHandlePaint)
+    }
+
+    private fun handleCenter(cell: TerminalCell, isEnd: Boolean): Pair<Float, Float> {
+        val current = emulator ?: return 0f to 0f
+        val step = renderer.fontLineSpacing.toFloat()
+        val fontWidth = renderer.fontWidth
+        val visRow = (cell.row - topRow).coerceIn(0, max(0, current.mRows - 1))
+        val x = if (isEnd) (cell.col + 1) * fontWidth else cell.col * fontWidth
+        val y = if (isEnd) (visRow + 1) * step else visRow * step
+        return x.coerceIn(0f, width.toFloat()) to y.coerceIn(0f, height.toFloat())
+    }
+
+    private fun drawSelectionBar(canvas: Canvas) {
+        selectionBarRects.clear()
+        if (!selectionMode) return
+        val density = resources.displayMetrics.density
+        val selected = selection?.normalized() ?: return
+        val toolbarHeight = 44f * density
+        val gap = 12f * density
+        val margin = 8f * density
+        val widths = listOf(64f, 64f, 84f, 44f)
+        val toolbarWidth = (widths.sum() + 16f) * density
+        val start = handleCenter(selected.start, isEnd = false)
+        val end = handleCenter(selected.end, isEnd = true)
+        var top = minOf(start.second, end.second) - toolbarHeight - gap
+        if (top < margin) top = maxOf(start.second, end.second) + gap
+        top = top.coerceIn(margin, (height - toolbarHeight - margin).coerceAtLeast(margin))
+        val left = ((width - toolbarWidth) / 2f).coerceIn(margin, (width - toolbarWidth - margin).coerceAtLeast(margin))
+        val toolbarRect = RectF(left, top, left + toolbarWidth, top + toolbarHeight)
+        canvas.drawRoundRect(toolbarRect, 10f * density, 10f * density, selectionBarBgPaint)
+        val baseline = top + toolbarHeight / 2f - (selectionBarTextPaint.ascent() + selectionBarTextPaint.descent()) / 2f
+        val actions = listOf(
+            SelectionBarAction.COPY to R.string.copy,
+            SelectionBarAction.PASTE to R.string.paste,
+            SelectionBarAction.SELECT_ALL to R.string.terminal_select_all,
+            SelectionBarAction.MORE to R.string.more,
+        )
+        var x = left + 8f * density
+        actions.forEachIndexed { index, (action, labelId) ->
+            val widthPx = widths[index] * density
+            val rect = RectF(x, top, x + widthPx, top + toolbarHeight)
+            selectionBarRects[action] = rect
+            canvas.drawText(context.getString(labelId), rect.centerX(), baseline, selectionBarTextPaint)
+            x += widthPx
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
@@ -474,7 +556,6 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         super.performLongClick()
         val clipboard = context.getSystemService(ClipboardManager::class.java)
         val items = intArrayOf(
-            R.string.copy_from_screen,
             R.string.copy_whole_session,
             R.string.paste,
             R.string.save_transcript,
@@ -487,16 +568,15 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                 .setTitle(context.getString(R.string.terminal))
                 .setItems(items.map(context::getString).toTypedArray()) { _, which ->
                     when (which) {
-                        0 -> startCopyFromScreen()
-                        1 -> showCopyWholeSessionDialog(clipboard)
-                        2 -> {
+                        0 -> showCopyWholeSessionDialog(clipboard)
+                        1 -> {
                             val text = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
                             if (text.isNotEmpty()) onInput(text)
                         }
-                        3 -> saveTranscriptToFile()
-                        4 -> shareTranscript()
-                        5 -> keepScreenOn = !keepScreenOn
-                        6 -> clearTerminalScreen()
+                        2 -> saveTranscriptToFile()
+                        3 -> shareTranscript()
+                        4 -> keepScreenOn = !keepScreenOn
+                        5 -> clearTerminalScreen()
                     }
                 }
                 .show()
@@ -506,6 +586,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
 
     private fun clearTerminalScreen() {
         val current = emulator ?: return
+        if (selectionMode) exitSelectionMode()
         drainPendingNow()
         current.screen.clearTranscript()
         val clearSequence = "\u001B[H\u001B[2J\u001B[3J".toByteArray()
@@ -667,34 +748,194 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         )
     }
 
-    private fun startCopyFromScreen() {
-        copyScreenStep = 1
-        selectionStart = null
-        selectionEnd = null
-        invalidate()
-    }
-
-    private fun positionFromTouch(event: MotionEvent): Pair<Int, Int> {
-        val column = max(0, (event.x / renderer.fontWidth).toInt())
-        val row = topRow + max(0, (event.y / renderer.fontLineSpacing).toInt())
-        return column to row
-    }
-
-    private fun finishCopyFromScreen() {
-        val rawStart = selectionStart ?: return
-        val rawEnd = selectionEnd ?: return
-        val (start, end) = if (rawStart.second < rawEnd.second || (rawStart.second == rawEnd.second && rawStart.first <= rawEnd.first)) {
-            rawStart to rawEnd
-        } else {
-            rawEnd to rawStart
+    private fun scheduleLongPress() {
+        cancelPendingLongPress()
+        val runnable = Runnable {
+            longPressRunnable = null
+            if (!isSessionReady || selectionMode) return@Runnable
+            val current = emulator ?: return@Runnable
+            val cell = positionFromTouch(downX, downY)
+            val word = wordSelectionAtCell(cell) ?: TerminalSelection(cell, cell)
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            selectionMode = true
+            selection = word
+            selectionAnchor = null
+            draggingHandle = null
+            selectionDragMoved = true
+            pendingOutsideSelection = false
+            pendingInsideTap = false
+            barPressedAction = null
+            longPressWord = word
+            current.clearScrollCounter()
+            invalidate()
         }
-        val text = emulator?.screen?.getSelectedText(start.first, start.second, end.first, end.second).orEmpty()
+        longPressRunnable = runnable
+        postDelayed(runnable, 500)
+    }
+
+    private fun cancelPendingLongPress() {
+        longPressRunnable?.let { removeCallbacks(it) }
+        longPressRunnable = null
+    }
+
+    private fun positionFromTouch(event: MotionEvent): TerminalCell = positionFromTouch(event.x, event.y)
+
+    private fun positionFromTouch(x: Float, y: Float): TerminalCell {
+        val current = emulator ?: return TerminalCell(0, 0)
+        val fontWidth = renderer.fontWidth.coerceAtLeast(1f)
+        val step = renderer.fontLineSpacing.toFloat().coerceAtLeast(1f)
+        val col = (x / fontWidth).toInt().coerceIn(0, max(0, current.mColumns - 1))
+        val row = (topRow + (y / step).toInt()).coerceIn(topRow, topRow + max(0, current.mRows - 1))
+        return TerminalCell(col, row)
+    }
+
+    private fun selectionBarActionAt(x: Float, y: Float): SelectionBarAction? =
+        selectionBarRects.entries.firstOrNull { it.value.contains(x, y) }?.key
+
+    private fun wordSelectionAtCell(cell: TerminalCell): TerminalSelection? {
+        val current = emulator ?: return null
+        val line = lineTextAt(current.screen, current.mColumns, cell.row)
+        return wordSelectionAt(line, cell.col, cell.row, current.mColumns)
+    }
+
+    private fun updateSelectionHandle(cell: TerminalCell) {
+        val current = selection ?: return
+        val ordered = current.normalized()
+        selection = when (draggingHandle) {
+            SelectionHandle.START -> TerminalSelection(cell, ordered.end)
+            SelectionHandle.END -> TerminalSelection(ordered.start, cell)
+            null -> current
+        }
+    }
+
+    private fun hitSelectionHandle(event: MotionEvent): SelectionHandle? {
+        val current = selection ?: return null
+        val fontWidth = renderer.fontWidth.coerceAtLeast(1f)
+        val step = renderer.fontLineSpacing.toFloat().coerceAtLeast(1f)
+        val touchCol = (event.x / fontWidth).toInt()
+        val touchRow = topRow + (event.y / step).toInt()
+        val hitRadius = 20f * resources.displayMetrics.density
+        val ordered = current.normalized()
+        val start = handleCenter(ordered.start, isEnd = false)
+        val end = handleCenter(ordered.end, isEnd = true)
+        val startHit = hypot(event.x - start.first, event.y - start.second) <= hitRadius
+        val endHit = hypot(event.x - end.first, event.y - end.second) <= hitRadius
+        if (startHit || endHit) {
+            return if (startHit && !endHit) SelectionHandle.START else SelectionHandle.END
+        }
+        val colTolerance = max(1, (hitRadius / fontWidth).toInt())
+        val rowTolerance = max(1, (hitRadius / step).toInt())
+        return selectionHandleAt(current, touchCol, touchRow, colTolerance, rowTolerance)
+    }
+
+    private fun startAutoScrollIfNeeded() {
+        if (autoScrollRunnable != null) return
+        val runnable = object : Runnable {
+            override fun run() {
+                if (!selectionMode || (draggingHandle == null && selectionAnchor == null)) {
+                    autoScrollRunnable = null
+                    return
+                }
+                val current = emulator ?: run { autoScrollRunnable = null; return }
+                val edge = 28f * resources.displayMetrics.density
+                val activeRows = current.screen.activeTranscriptRows
+                val delta = when {
+                    lastTouchY < edge && topRow > -activeRows -> -1
+                    lastTouchY > height - edge && topRow < 0 -> 1
+                    else -> 0
+                }
+                if (delta != 0) {
+                    topRow = (topRow + delta).coerceIn(-activeRows, 0)
+                    linksDirty = true
+                    val cell = positionFromTouch(lastTouchX, lastTouchY)
+                    if (draggingHandle != null) {
+                        updateSelectionHandle(cell)
+                    } else {
+                        selectionAnchor?.let { selection = TerminalSelection(it, cell) }
+                    }
+                    invalidate()
+                }
+                postDelayed(this, 50)
+            }
+        }
+        autoScrollRunnable = runnable
+        postDelayed(runnable, 50)
+    }
+
+    private fun stopAutoScroll() {
+        autoScrollRunnable?.let { removeCallbacks(it) }
+        autoScrollRunnable = null
+    }
+
+    private fun copySelection() {
+        val current = emulator ?: return
+        val selected = selection?.normalized() ?: return
+        val text = current.screen.getSelectedText(
+            selected.start.col,
+            selected.start.row,
+            selected.end.col,
+            selected.end.row,
+        ).orEmpty()
+        if (text.isEmpty()) {
+            Toast.makeText(context, context.getString(R.string.terminal_nothing_selected), Toast.LENGTH_SHORT).show()
+            return
+        }
         context.getSystemService(ClipboardManager::class.java)
             ?.setPrimaryClip(ClipData.newPlainText("terminal", text))
-        copyScreenStep = 0
-        selectionStart = null
-        selectionEnd = null
+        Toast.makeText(context, context.getString(R.string.terminal_copied_chars, text.length), Toast.LENGTH_SHORT).show()
+        exitSelectionMode()
+    }
+
+    private fun pasteFromClipboard() {
+        val clipboard = context.getSystemService(ClipboardManager::class.java)
+        val text = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+        if (text.isNotEmpty()) onInput(text)
+        exitSelectionMode()
+    }
+
+    private fun selectAllVisible() {
+        val current = emulator ?: return
+        selection = TerminalSelection(
+            TerminalCell(0, topRow),
+            TerminalCell(max(0, current.mColumns - 1), topRow + max(0, current.mRows - 1)),
+        )
+        selectionAnchor = null
+        draggingHandle = null
         invalidate()
+    }
+
+    private fun performSelectionBarAction(action: SelectionBarAction) {
+        when (action) {
+            SelectionBarAction.COPY -> copySelection()
+            SelectionBarAction.PASTE -> pasteFromClipboard()
+            SelectionBarAction.SELECT_ALL -> selectAllVisible()
+            SelectionBarAction.MORE -> {
+                exitSelectionMode()
+                performLongClick()
+            }
+        }
+    }
+
+    private fun exitSelectionMode() {
+        stopAutoScroll()
+        cancelPendingLongPress()
+        longPressWord = null
+        selectionMode = false
+        selection = null
+        selectionAnchor = null
+        draggingHandle = null
+        selectionDragMoved = false
+        pendingOutsideSelection = false
+        pendingInsideTap = false
+        barPressedAction = null
+        selectionBarRects.clear()
+        invalidate()
+    }
+
+    fun cancelSelection(): Boolean {
+        if (!selectionMode) return false
+        exitSelectionMode()
+        return true
     }
 
     /**
@@ -831,22 +1072,169 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         return true
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
+    private fun handleSelectionTouch(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                downAt = System.currentTimeMillis()
+                parent?.requestDisallowInterceptTouchEvent(true)
+                downX = event.x
+                downY = event.y
+                lastTouchX = event.x
+                lastTouchY = event.y
+                longPressWord = null
+                val barAction = selectionBarActionAt(event.x, event.y)
+                if (barAction != null) {
+                    barPressedAction = barAction
+                    invalidate()
+                    return true
+                }
+                barPressedAction = null
+                val cell = positionFromTouch(event)
+                val handle = hitSelectionHandle(event)
+                if (handle != null) {
+                    draggingHandle = handle
+                    selectionAnchor = null
+                    selectionDragMoved = true
+                    pendingOutsideSelection = false
+                    pendingInsideTap = false
+                    startAutoScrollIfNeeded()
+                    return true
+                }
+                val current = selection
+                if (current != null) {
+                    if (current.contains(cell, emulator?.mColumns ?: 0)) {
+                        pendingInsideTap = true
+                        pendingOutsideSelection = false
+                    } else {
+                        pendingOutsideSelection = true
+                        pendingInsideTap = false
+                    }
+                } else {
+                    pendingOutsideSelection = false
+                    pendingInsideTap = false
+                }
+                selectionAnchor = cell
+                selectionDragMoved = false
+                draggingHandle = null
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                lastTouchX = event.x
+                lastTouchY = event.y
+                if (barPressedAction != null) {
+                    if (selectionBarActionAt(event.x, event.y) != barPressedAction) barPressedAction = null
+                    return true
+                }
+                val cell = positionFromTouch(event)
+                val word = longPressWord
+                if (word != null && draggingHandle == null) {
+                    val ordered = word.normalized()
+                    val outside = cell.row < ordered.start.row || cell.row > ordered.end.row ||
+                        cell.col < ordered.start.col || cell.col > ordered.end.col
+                    if (outside) {
+                        val anchor = if (cell.row < ordered.start.row || (cell.row == ordered.start.row && cell.col < ordered.start.col)) {
+                            ordered.end
+                        } else {
+                            ordered.start
+                        }
+                        selectionAnchor = anchor
+                        selection = TerminalSelection(anchor, cell)
+                        longPressWord = null
+                        startAutoScrollIfNeeded()
+                        invalidate()
+                    }
+                    return true
+                }
+                if (draggingHandle != null) {
+                    updateSelectionHandle(cell)
+                    selectionDragMoved = true
+                    startAutoScrollIfNeeded()
+                    invalidate()
+                    return true
+                }
+                val anchor = selectionAnchor ?: return true
+                if (!selectionDragMoved && hypot(event.x - downX, event.y - downY) > tapSlopPx) {
+                    selectionDragMoved = true
+                    pendingOutsideSelection = false
+                    pendingInsideTap = false
+                }
+                if (selectionDragMoved) {
+                    selection = TerminalSelection(anchor, cell)
+                    startAutoScrollIfNeeded()
+                    invalidate()
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                lastTouchX = event.x
+                lastTouchY = event.y
+                val barAction = barPressedAction
+                barPressedAction = null
+                if (barAction != null) {
+                    if (selectionBarActionAt(event.x, event.y) == barAction) performSelectionBarAction(barAction)
+                    invalidate()
+                    return true
+                }
+                stopAutoScroll()
+                val cell = positionFromTouch(event)
+                if (longPressWord != null) {
+                    longPressWord = null
+                    invalidate()
+                    return true
+                }
+                if (draggingHandle != null) {
+                    updateSelectionHandle(cell)
+                    draggingHandle = null
+                    invalidate()
+                    return true
+                }
+                val anchor = selectionAnchor
+                if (anchor != null) {
+                    if (selectionDragMoved) {
+                        selection = TerminalSelection(anchor, cell)
+                    } else if (pendingOutsideSelection) {
+                        exitSelectionMode()
+                        return true
+                    } else if (!pendingInsideTap) {
+                        selection = wordSelectionAtCell(cell) ?: TerminalSelection(cell, cell)
+                    }
+                    selectionAnchor = null
+                    selectionDragMoved = false
+                    pendingOutsideSelection = false
+                    pendingInsideTap = false
+                    invalidate()
+                    return true
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                stopAutoScroll()
+                longPressWord = null
+                selectionAnchor = null
+                draggingHandle = null
+                selectionDragMoved = false
+                pendingOutsideSelection = false
+                pendingInsideTap = false
+                barPressedAction = null
+                invalidate()
+                return true
+            }
+        }
+        return true
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (selectionMode) return handleSelectionTouch(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
                 downX = event.x
                 downY = event.y
                 lastY = event.y
                 parent?.requestDisallowInterceptTouchEvent(true)
+                scheduleLongPress()
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if (copyScreenStep != 0) {
-                    if (copyScreenStep == 1) selectionStart = positionFromTouch(event) else selectionEnd = positionFromTouch(event)
-                    invalidate()
-                    return true
-                }
+                if (hypot(event.x - downX, event.y - downY) > tapSlopPx) cancelPendingLongPress()
                 val deltaRows = ((event.y - lastY) / renderer.fontLineSpacing).toInt()
                 if (deltaRows != 0) {
                     val activeRows = emulator?.screen?.activeTranscriptRows ?: 0
@@ -858,31 +1246,21 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_UP -> {
-                if (copyScreenStep == 1) {
-                    selectionStart = positionFromTouch(event)
-                    selectionEnd = selectionStart
-                    copyScreenStep = 2
-                    invalidate()
-                    return true
-                }
-                if (copyScreenStep == 2) {
-                    selectionEnd = positionFromTouch(event)
-                    finishCopyFromScreen()
-                    return true
-                }
-                val longPress = System.currentTimeMillis() - downAt > 500
+                cancelPendingLongPress()
                 // 链接命中再放宽移动阈值（点细下划线时手指常微抖）
                 val linkSlop = tapSlopPx * 2.2f
                 val movedFar = hypot(event.x - downX, event.y - downY) > linkSlop
                 val movedTap = hypot(event.x - downX, event.y - downY) > tapSlopPx
-                if (longPress) {
-                    performLongClick()
-                } else if (!movedFar && handleLinkTap(event)) {
+                if (!movedFar && handleLinkTap(event)) {
                     // 点到链接：已弹窗
                 } else if (!movedTap) {
                     performClick()
                     onTap()
                 }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                cancelPendingLongPress()
                 return true
             }
         }
