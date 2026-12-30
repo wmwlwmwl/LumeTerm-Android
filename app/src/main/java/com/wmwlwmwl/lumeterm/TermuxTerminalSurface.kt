@@ -19,6 +19,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.widget.EditText
 import android.widget.Toast
+import com.termux.terminal.TerminalBuffer
 import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TextStyle
 import java.text.SimpleDateFormat
@@ -72,6 +73,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     private var longPressWord: TerminalSelection? = null
     private var handleFixedCell: TerminalCell? = null
     private var handleOffset: TerminalCell? = null
+    private var selectionScreen: TerminalBuffer? = null
     private val selectionBarRects = HashMap<SelectionBarAction, RectF>()
     /** 选择文本对话框打开时：冻结自动滚到底，且对话框只用打开瞬间的快照 */
     private var selectTextDialogOpen = false
@@ -290,6 +292,9 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         linksDirty = true
         val scrollDelta = current.getScrollCounter()
         if (scrollDelta != 0) current.clearScrollCounter()
+        if (selectionMode && selectionScreen !== current.screen) {
+            exitSelectionMode()
+        }
         val activeSelection = selection
         if (selectionMode && activeSelection != null && scrollDelta != 0) {
             val fullScrollRows = activeRowsAfter - activeRowsBefore
@@ -383,6 +388,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         stopAutoScroll()
         cancelPendingLongPress()
         selectionMode = false
+        selectionScreen = null
         selectionBarRects.clear()
         removeCallbacks(applyResize)
         removeCallbacks(drawAfterResize)
@@ -793,6 +799,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             selectionMode = true
             selection = word
+            selectionScreen = current.screen
             selectionAnchor = null
             draggingHandle = null
             selectionDragMoved = true
@@ -950,6 +957,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
             TerminalCell(0, topRow),
             TerminalCell(max(0, current.mColumns - 1), topRow + max(0, current.mRows - 1)),
         )
+        selectionScreen = current.screen
         selectionAnchor = null
         draggingHandle = null
         invalidate()
@@ -973,6 +981,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         longPressWord = null
         selectionMode = false
         selection = null
+        selectionScreen = null
         selectionAnchor = null
         draggingHandle = null
         handleFixedCell = null

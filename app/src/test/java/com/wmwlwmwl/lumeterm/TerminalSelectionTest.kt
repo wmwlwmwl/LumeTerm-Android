@@ -89,6 +89,16 @@ class TerminalSelectionTest {
     }
 
     @Test
+    fun skipsZeroWidthCombiningMarkAfterPreviousCell() {
+        assertNull(wordSelectionAt("a\u0301 b", col = 1, row = 0, cols = 10))
+        assertNull(wordSelectionAt("a b", col = 1, row = 0, cols = 10))
+        assertEquals(
+            TerminalSelection(TerminalCell(2, 0), TerminalCell(2, 0)),
+            wordSelectionAt("a\u0301 b", col = 2, row = 0, cols = 10),
+        )
+    }
+
+    @Test
     fun selectsLastWordWhenTouchingPastLineEnd() {
         val selection = wordSelectionAt("abc", col = 9, row = 0, cols = 10)
         assertEquals(TerminalSelection(TerminalCell(0, 0), TerminalCell(2, 0)), selection)
