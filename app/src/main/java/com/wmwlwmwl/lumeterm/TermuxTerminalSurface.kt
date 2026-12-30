@@ -70,6 +70,8 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     private var autoScrollRunnable: Runnable? = null
     private var longPressRunnable: Runnable? = null
     private var longPressWord: TerminalSelection? = null
+    private var handleFixedCell: TerminalCell? = null
+    private var handleOffset: TerminalCell? = null
     private val selectionBarRects = HashMap<SelectionBarAction, RectF>()
     /** 选择文本对话框打开时：冻结自动滚到底，且对话框只用打开瞬间的快照 */
     private var selectTextDialogOpen = false
@@ -132,6 +134,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                 postDelayed(drawAfterResize, 600)
                 postDelayed(forceResizeRelease, 1200)
                 current.resize(columns, rows, renderer.fontWidth.toInt(), renderer.fontLineSpacing)
+                clampTopRow(current)
                 linksDirty = true
                 onResize(columns, rows)
             }
@@ -217,6 +220,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
             val columns = max(20, (width / renderer.fontWidth).toInt())
             val rows = max(5, height / renderer.fontLineSpacing)
             current.resize(columns, rows, renderer.fontWidth.toInt(), renderer.fontLineSpacing)
+            clampTopRow(current)
             linksDirty = true
             onResize(columns, rows)
             invalidate()
@@ -263,12 +267,18 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         if (more) post(drainRunnable)
     }
 
+    private fun clampTopRow(current: TerminalEmulator) {
+        val activeRows = current.screen.activeTranscriptRows
+        topRow = topRow.coerceIn(-activeRows, 0)
+    }
+
     private fun writeBatch(batch: Collection<ByteArray>) {
         val current = emulator
         if (current == null) {
             pending.addAll(batch)
             return
         }
+        val activeRowsBefore = current.screen.activeTranscriptRows
         for (data in batch) {
             current.append(data, data.size)
             if (resizeRedrawPending) {
@@ -276,27 +286,50 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                 resizeOutputChunks++
             }
         }
+        val activeRowsAfter = current.screen.activeTranscriptRows
         linksDirty = true
         val scrollDelta = current.getScrollCounter()
         if (scrollDelta != 0) current.clearScrollCounter()
         val activeSelection = selection
-        if (selectionMode && activeSelection != null) {
-            if (scrollDelta != 0) {
-                val activeRows = current.screen.activeTranscriptRows
-                val minRow = -activeRows
+        if (selectionMode && activeSelection != null && scrollDelta != 0) {
+            val fullScrollRows = activeRowsAfter - activeRowsBefore
+            if (fullScrollRows <= 0 || fullScrollRows != scrollDelta) {
+                // DECSTBM 局部滚动或历史已满时无法确认全屏位移，取消选区避免复制错行
+                exitSelectionMode()
+            } else {
+                val minRow = -activeRowsAfter
                 val maxRow = current.mRows - 1
                 val shifted = activeSelection.shiftedRows(-scrollDelta)
                 val shiftedAnchor = selectionAnchor?.let { it.copy(row = it.row - scrollDelta) }
-                if (shifted.start.row < minRow || shifted.end.row > maxRow || (shiftedAnchor != null && shiftedAnchor.row < minRow)) {
+                val shiftedWord = longPressWord?.shiftedRows(-scrollDelta)
+                val shiftedFixed = handleFixedCell?.let { it.copy(row = it.row - scrollDelta) }
+                val invalid = !shifted.isWithinRows(minRow, maxRow) ||
+                    (shiftedAnchor != null && shiftedAnchor.row !in minRow..maxRow) ||
+                    (shiftedWord != null && !shiftedWord.isWithinRows(minRow, maxRow)) ||
+                    (shiftedFixed != null && shiftedFixed.row !in minRow..maxRow)
+                if (invalid) {
                     exitSelectionMode()
                 } else {
                     selection = shifted
                     selectionAnchor = shiftedAnchor
+                    longPressWord = shiftedWord
+                    handleFixedCell = shiftedFixed
                     topRow = (topRow - scrollDelta).coerceIn(minRow, 0)
                 }
             }
-        } else if (!selectTextDialogOpen) {
+        } else if (!selectionMode && !selectTextDialogOpen) {
             topRow = 0
+        }
+        clampTopRow(current)
+        val currentSelection = selection
+        if (selectionMode && currentSelection != null) {
+            val minRow = -current.screen.activeTranscriptRows
+            val maxRow = current.mRows - 1
+            val invalid = !currentSelection.isWithinRows(minRow, maxRow) ||
+                (selectionAnchor?.row?.let { it !in minRow..maxRow } == true) ||
+                (longPressWord?.isWithinRows(minRow, maxRow) == false) ||
+                (handleFixedCell?.row?.let { it !in minRow..maxRow } == true)
+            if (invalid) exitSelectionMode()
         }
         if (resizeRedrawPending) {
             // 初始等待 600ms；之后每批输出后再等 150ms。
@@ -370,6 +403,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         }
         canvas.drawColor(surfaceBackgroundColor)
         val current = emulator ?: return
+        clampTopRow(current)
         renderer.render(current, canvas, topRow, -1, -1, -1, -1)
         drawLinkHighlights(canvas, current)
         drawSelection(canvas)
@@ -780,12 +814,28 @@ class TermuxTerminalSurface(context: Context) : View(context) {
 
     private fun positionFromTouch(event: MotionEvent): TerminalCell = positionFromTouch(event.x, event.y)
 
-    private fun positionFromTouch(x: Float, y: Float): TerminalCell {
-        val current = emulator ?: return TerminalCell(0, 0)
+    private fun positionFromTouchRaw(x: Float, y: Float): TerminalCell {
         val fontWidth = renderer.fontWidth.coerceAtLeast(1f)
         val step = renderer.fontLineSpacing.toFloat().coerceAtLeast(1f)
-        val col = (x / fontWidth).toInt().coerceIn(0, max(0, current.mColumns - 1))
-        val row = (topRow + (y / step).toInt()).coerceIn(topRow, topRow + max(0, current.mRows - 1))
+        return TerminalCell((x / fontWidth).toInt(), topRow + (y / step).toInt())
+    }
+
+    private fun positionFromTouch(x: Float, y: Float): TerminalCell {
+        val current = emulator ?: return TerminalCell(0, 0)
+        val raw = positionFromTouchRaw(x, y)
+        val col = raw.col.coerceIn(0, max(0, current.mColumns - 1))
+        val row = raw.row.coerceIn(topRow, topRow + max(0, current.mRows - 1))
+        return TerminalCell(col, row)
+    }
+
+    private fun handleCellFromTouch(event: MotionEvent): TerminalCell = handleCellFromTouch(event.x, event.y)
+
+    private fun handleCellFromTouch(x: Float, y: Float): TerminalCell {
+        val current = emulator ?: return TerminalCell(0, 0)
+        val raw = positionFromTouchRaw(x, y)
+        val offset = handleOffset ?: TerminalCell(0, 0)
+        val col = (raw.col + offset.col).coerceIn(0, max(0, current.mColumns - 1))
+        val row = (raw.row + offset.row).coerceIn(topRow, topRow + max(0, current.mRows - 1))
         return TerminalCell(col, row)
     }
 
@@ -801,9 +851,10 @@ class TermuxTerminalSurface(context: Context) : View(context) {
     private fun updateSelectionHandle(cell: TerminalCell) {
         val current = selection ?: return
         val ordered = current.normalized()
+        val fixed = handleFixedCell ?: if (draggingHandle == SelectionHandle.START) ordered.end else ordered.start
         selection = when (draggingHandle) {
-            SelectionHandle.START -> TerminalSelection(cell, ordered.end)
-            SelectionHandle.END -> TerminalSelection(ordered.start, cell)
+            SelectionHandle.START -> TerminalSelection(cell, fixed)
+            SelectionHandle.END -> TerminalSelection(fixed, cell)
             null -> current
         }
     }
@@ -847,10 +898,10 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                 if (delta != 0) {
                     topRow = (topRow + delta).coerceIn(-activeRows, 0)
                     linksDirty = true
-                    val cell = positionFromTouch(lastTouchX, lastTouchY)
                     if (draggingHandle != null) {
-                        updateSelectionHandle(cell)
+                        updateSelectionHandle(handleCellFromTouch(lastTouchX, lastTouchY))
                     } else {
+                        val cell = positionFromTouch(lastTouchX, lastTouchY)
                         selectionAnchor?.let { selection = TerminalSelection(it, cell) }
                     }
                     invalidate()
@@ -924,6 +975,8 @@ class TermuxTerminalSurface(context: Context) : View(context) {
         selection = null
         selectionAnchor = null
         draggingHandle = null
+        handleFixedCell = null
+        handleOffset = null
         selectionDragMoved = false
         pendingOutsideSelection = false
         pendingInsideTap = false
@@ -1091,6 +1144,11 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                 val cell = positionFromTouch(event)
                 val handle = hitSelectionHandle(event)
                 if (handle != null) {
+                    val ordered = selection?.normalized() ?: return true
+                    val endpoint = if (handle == SelectionHandle.START) ordered.start else ordered.end
+                    val raw = positionFromTouchRaw(event.x, event.y)
+                    handleFixedCell = if (handle == SelectionHandle.START) ordered.end else ordered.start
+                    handleOffset = TerminalCell(endpoint.col - raw.col, endpoint.row - raw.row)
                     draggingHandle = handle
                     selectionAnchor = null
                     selectionDragMoved = true
@@ -1145,7 +1203,7 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                     return true
                 }
                 if (draggingHandle != null) {
-                    updateSelectionHandle(cell)
+                    updateSelectionHandle(handleCellFromTouch(event))
                     selectionDragMoved = true
                     startAutoScrollIfNeeded()
                     invalidate()
@@ -1182,8 +1240,10 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                     return true
                 }
                 if (draggingHandle != null) {
-                    updateSelectionHandle(cell)
+                    updateSelectionHandle(handleCellFromTouch(event))
                     draggingHandle = null
+                    handleFixedCell = null
+                    handleOffset = null
                     invalidate()
                     return true
                 }
@@ -1211,6 +1271,8 @@ class TermuxTerminalSurface(context: Context) : View(context) {
                 longPressWord = null
                 selectionAnchor = null
                 draggingHandle = null
+                handleFixedCell = null
+                handleOffset = null
                 selectionDragMoved = false
                 pendingOutsideSelection = false
                 pendingInsideTap = false

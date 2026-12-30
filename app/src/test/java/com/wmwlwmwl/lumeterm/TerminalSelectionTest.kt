@@ -53,6 +53,14 @@ class TerminalSelectionTest {
     }
 
     @Test
+    fun checksNormalizedRowBounds() {
+        val reversed = TerminalSelection(TerminalCell(5, 3), TerminalCell(2, 1))
+        assertTrue(reversed.isWithinRows(1, 3))
+        assertFalse(reversed.isWithinRows(2, 3))
+        assertFalse(reversed.isWithinRows(1, 2))
+    }
+
+    @Test
     fun containsChecksRowAndColumnRanges() {
         val selection = TerminalSelection(TerminalCell(3, 1), TerminalCell(2, 3))
         assertTrue(selection.contains(TerminalCell(3, 1), 10))

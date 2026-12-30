@@ -38,6 +38,11 @@ data class TerminalSelection(val start: TerminalCell, val end: TerminalCell) {
         return ranges
     }
 
+    fun isWithinRows(minRow: Int, maxRow: Int): Boolean {
+        val ordered = normalized()
+        return ordered.start.row >= minRow && ordered.end.row <= maxRow
+    }
+
     fun contains(cell: TerminalCell, cols: Int): Boolean {
         if (cols <= 0) return false
         val ordered = normalized()
